@@ -47,14 +47,14 @@ struct Blob;
 static BINDINGS: OnceCell<Box<dyn PdfiumLibraryBindings>> = OnceCell::new();
 
 #[cfg(feature = "thread_safe")]
-pub(crate) trait PdfiumLibraryBindingsAccessor: Send + Sync {
+pub trait PdfiumLibraryBindingsAccessor: Send + Sync {
     fn bindings(&self) -> &dyn PdfiumLibraryBindings {
         BINDINGS.wait().as_ref()
     }
 }
 
 #[cfg(not(feature = "thread_safe"))]
-pub(crate) trait PdfiumLibraryBindingsAccessor {
+pub trait PdfiumLibraryBindingsAccessor {
     fn bindings(&self) -> &dyn PdfiumLibraryBindings {
         BINDINGS.get().unwrap().as_ref()
     }
