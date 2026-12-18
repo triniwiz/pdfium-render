@@ -29,6 +29,13 @@ pub(crate) mod static_bindings;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm_bindings;
 
+// These implementations are all single-threaded (because Pdfium itself is single-threaded).
+// Any of them can be wrapped by thread_safe::ThreadSafePdfiumBindings to
+// create a thread-safe architecture-specific implementation of the PdfiumLibraryBindings trait.
+
+#[cfg(feature = "thread_safe")]
+pub(crate) mod thread_safe;
+
 // The following dummy declarations are used only when running cargo doc.
 // They allow documentation of any target-specific functionality to be included
 // in documentation generated on a different target.
@@ -58,6 +65,10 @@ pub use crate::bindgen::{
 
 #[cfg(any(
     feature = "pdfium_future",
+    feature = "pdfium_8179",
+    feature = "pdfium_8125",
+    feature = "pdfium_7881",
+    feature = "pdfium_7763",
     feature = "pdfium_7543",
     feature = "pdfium_7350",
     feature = "pdfium_7215",
@@ -72,6 +83,24 @@ pub use crate::bindgen::{
 ))]
 pub use crate::bindgen::FPDF_STRUCTELEMENT_ATTR_VALUE;
 
+#[cfg(any(
+    feature = "pdfium_7543",
+    feature = "pdfium_7350",
+    feature = "pdfium_7215",
+    feature = "pdfium_7123",
+    feature = "pdfium_6996",
+    feature = "pdfium_6721",
+    feature = "pdfium_6666"
+))]
+use crate::bindgen::FPDF_BYTESTRING;
+
+#[cfg(any(
+    feature = "pdfium_future",
+    feature = "pdfium_8179",
+    feature = "pdfium_8125"
+))]
+use crate::bindgen::FPDF_TEXT_DIRECTION;
+
 #[cfg(feature = "pdfium_use_skia")]
 pub use crate::bindgen::FPDF_SKIA_CANVAS;
 
@@ -83,9 +112,11 @@ use crate::bindings::version::PdfiumApiVersion;
 use crate::error::{PdfiumError, PdfiumInternalError};
 use crate::pdf::bitmap::PdfBitmap;
 use crate::pdf::color::PdfColor;
+use crate::pdf::document::form::PdfForm;
 use crate::pdf::document::page::object::private::internal::PdfPageObjectPrivate;
 use crate::pdf::document::page::object::PdfPageObject;
 use crate::pdf::document::page::PdfPage;
+use crate::pdf::document::signature::PdfSignature;
 use crate::pdf::document::PdfDocument;
 use crate::pdf::matrix::PdfMatrix;
 use crate::pdf::rect::PdfRect;
@@ -96,9 +127,34 @@ use crate::utils::pixels::{
 use crate::utils::utf16le::{
     get_pdfium_utf16le_bytes_from_str, get_string_from_pdfium_utf16le_bytes,
 };
-use std::os::raw::{
+use std::ffi::{
     c_char, c_double, c_float, c_int, c_long, c_uchar, c_uint, c_ulong, c_ushort, c_void,
 };
+
+#[cfg(any(
+    feature = "pdfium_7543",
+    feature = "pdfium_7350",
+    feature = "pdfium_7215",
+    feature = "pdfium_7123",
+    feature = "pdfium_6996",
+    feature = "pdfium_6721",
+    feature = "pdfium_6666"
+))]
+use std::ffi::CString;
+
+/// Length in bytes of a bitmap buffer with the given stride and height.
+///
+/// Pdfium reports both as `c_int`, so `stride * height` is an `i32` product and a bitmap over
+/// `i32::MAX` bytes wraps before anything widens the result. Multiplying in `usize` avoids that;
+/// a non-positive stride or height is Pdfium's error or empty-bitmap signal and yields zero.
+#[cfg(not(target_arch = "wasm32"))]
+fn bitmap_buffer_len(stride: std::os::raw::c_int, height: std::os::raw::c_int) -> usize {
+    if stride <= 0 || height <= 0 {
+        return 0;
+    }
+
+    (stride as usize).saturating_mul(height as usize)
+}
 
 /// Platform-independent function bindings to an external Pdfium library.
 /// On most platforms this will be an external shared library loaded dynamically
@@ -125,8 +181,7 @@ use std::os::raw::{
 /// * [PdfiumLibraryBindings::FPDFBitmap_GetBuffer]: this function is not available when compiling
 ///   to WASM. Use the globally-available [PdfiumLibraryBindings::FPDFBitmap_GetBuffer_as_vec]
 ///   or the WASM-specific [PdfiumLibraryBindings::FPDFBitmap_GetBuffer_as_array] functions instead.
-#[allow(drop_bounds)] // We want every bindings implementation to also provide a Drop implementation.
-pub trait PdfiumLibraryBindings: Send + Sync + Drop {
+pub trait PdfiumLibraryBindings: Send + Sync {
     /// Returns the canonical C-style boolean integer value 1, indicating `true`.
     #[inline]
     #[allow(non_snake_case)]
@@ -229,6 +284,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         page.page_handle()
     }
 
+    /// Returns Pdfium's internal `FPDF_FORMHANDLE` handle for the given [PdfForm].
+    #[inline]
+    fn get_handle_from_form(&self, form: &PdfForm) -> FPDF_FORMHANDLE {
+        form.handle()
+    }
+
     /// Returns Pdfium's internal `FPDF_PAGEOBJECT` handle for the given [PdfPageObject].
     #[inline]
     fn get_handle_from_object(&self, object: &PdfPageObject) -> FPDF_PAGEOBJECT {
@@ -239,6 +300,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     #[inline]
     fn get_handle_from_bitmap(&self, bitmap: &PdfBitmap) -> FPDF_BITMAP {
         bitmap.handle()
+    }
+
+    /// Returns Pdfium's internal `FPDF_SIGNATURE` handle for the given [PdfSignature].
+    #[inline]
+    fn get_handle_from_signature(&self, signature: &PdfSignature) -> FPDF_SIGNATURE {
+        signature.handle()
     }
 
     /// Returns Pdfium's internal `FS_MATRIX` struct representation for the given [PdfMatrix].
@@ -291,7 +358,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// You have to call this function before you can call any PDF processing functions.
     #[allow(non_snake_case)]
-    fn FPDF_InitLibraryWithConfig(&self, config: *const FPDF_LIBRARY_CONFIG);
+    unsafe fn FPDF_InitLibraryWithConfig(&self, config: *const FPDF_LIBRARY_CONFIG);
 
     /// Initializes the PDFium library (alternative form).
     ///
@@ -300,7 +367,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// call [PdfiumLibraryBindings::FPDF_InitLibraryWithConfig] instead.
     /// This will be deprecated in the future.
     #[allow(non_snake_case)]
-    fn FPDF_InitLibrary(&self);
+    unsafe fn FPDF_InitLibrary(&self);
 
     /// Releases global resources allocated to the PDFium library by [PdfiumLibraryBindings::FPDF_InitLibrary]
     /// or [PdfiumLibraryBindings::FPDF_InitLibraryWithConfig]. After this function is called,
@@ -308,15 +375,15 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// close other objects. It is recommended to close other objects before closing the library
     /// with this function.
     #[allow(non_snake_case)]
-    fn FPDF_DestroyLibrary(&self);
+    unsafe fn FPDF_DestroyLibrary(&self);
 
     /// Sets the policy for the sandbox environment.
     ///
     ///    `policy` -   The specified policy for setting, for example `FPDF_POLICY_MACHINETIME_ACCESS`.
     ///
-    ///    `enable` -   `true` to enable, `false` to disable the policy.
+    ///    `enable` -   `TRUE` to enable, `FALSE` to disable the policy.
     #[allow(non_snake_case)]
-    fn FPDF_SetSandBoxPolicy(&self, policy: FPDF_DWORD, enable: FPDF_BOOL);
+    unsafe fn FPDF_SetSandBoxPolicy(&self, policy: FPDF_DWORD, enable: FPDF_BOOL);
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "pdfium_use_win32")]
@@ -351,7 +418,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `true` if successful, `false` if unsuccessful (typically invalid input).
     #[allow(non_snake_case)]
-    fn FPDF_SetPrintMode(&self, mode: c_int);
+    unsafe fn FPDF_SetPrintMode(&self, mode: c_int);
 
     /// Gets the last error code when a function fails.
     ///
@@ -361,42 +428,42 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// This function only works in conjunction with APIs that mention `FPDF_GetLastError`
     /// in their documentation.
     #[allow(non_snake_case)]
-    fn FPDF_GetLastError(&self) -> c_ulong;
+    unsafe fn FPDF_GetLastError(&self) -> c_ulong;
 
     /// Coalesces the given individual R, G, B, and alpha color components into
     // a 32-bit hexadecimal 0xAARRGGBB value, suitable for passing to Pdfium.
     #[allow(non_snake_case)]
-    fn FPDF_ARGB(&self, a: u8, r: u8, g: u8, b: u8) -> FPDF_DWORD {
+    unsafe fn FPDF_ARGB(&self, a: u8, r: u8, g: u8, b: u8) -> FPDF_DWORD {
         PdfColor::new(r, g, b, a).as_pdfium_color()
     }
 
     /// Returns the blue component of the given color.
     #[allow(non_snake_case)]
-    fn FPDF_GetBValue(&self, argb: FPDF_DWORD) -> u8 {
+    unsafe fn FPDF_GetBValue(&self, argb: FPDF_DWORD) -> u8 {
         PdfColor::from_pdfium(argb).blue()
     }
 
     /// Returns the green component of the given color.
     #[allow(non_snake_case)]
-    fn FPDF_GetGValue(&self, argb: FPDF_DWORD) -> u8 {
+    unsafe fn FPDF_GetGValue(&self, argb: FPDF_DWORD) -> u8 {
         PdfColor::from_pdfium(argb).green()
     }
 
     /// Returns the red component of the given color.
     #[allow(non_snake_case)]
-    fn FPDF_GetRValue(&self, argb: FPDF_DWORD) -> u8 {
+    unsafe fn FPDF_GetRValue(&self, argb: FPDF_DWORD) -> u8 {
         PdfColor::from_pdfium(argb).red()
     }
 
     /// Returns the alpha component of the given color.
     #[allow(non_snake_case)]
-    fn FPDF_GetAValue(&self, argb: FPDF_DWORD) -> u8 {
+    unsafe fn FPDF_GetAValue(&self, argb: FPDF_DWORD) -> u8 {
         PdfColor::from_pdfium(argb).alpha()
     }
 
     /// Creates a new empty PDF document. Returns a handle to a new document, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDF_CreateNewDocument(&self) -> FPDF_DOCUMENT;
+    unsafe fn FPDF_CreateNewDocument(&self) -> FPDF_DOCUMENT;
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Opens and loads an existing PDF document.
@@ -421,7 +488,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// [PdfiumLibraryBindings::FPDF_LoadMemDocument], [PdfiumLibraryBindings::FPDF_LoadMemDocument64],
     /// or [PdfiumLibraryBindings::FPDF_LoadCustomDocument] functions instead.
     #[allow(non_snake_case)]
-    fn FPDF_LoadDocument(&self, file_path: &str, password: Option<&str>) -> FPDF_DOCUMENT;
+    unsafe fn FPDF_LoadDocument(&self, file_path: &str, password: Option<&str>) -> FPDF_DOCUMENT;
 
     /// Opens and loads an existing PDF document from memory.
     ///
@@ -448,7 +515,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// internally upgraded to [PdfiumLibraryBindings::FPDF_LoadMemDocument64] by `pdfium-render`.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDF_LoadMemDocument(&self, bytes: &[u8], password: Option<&str>) -> FPDF_DOCUMENT {
+    unsafe fn FPDF_LoadMemDocument(&self, bytes: &[u8], password: Option<&str>) -> FPDF_DOCUMENT {
         self.FPDF_LoadMemDocument64(bytes, password)
     }
 
@@ -473,7 +540,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If PDFium is built with the XFA module, the application should call [PdfiumLibraryBindings::FPDF_LoadXFA]
     /// function after the PDF document loaded to support XFA fields defined in the `fpdfformfill.h` file.
     #[allow(non_snake_case)]
-    fn FPDF_LoadMemDocument64(&self, data_buf: &[u8], password: Option<&str>) -> FPDF_DOCUMENT;
+    unsafe fn FPDF_LoadMemDocument64(
+        &self,
+        data_buf: &[u8],
+        password: Option<&str>,
+    ) -> FPDF_DOCUMENT;
 
     /// Loads a PDF document from a custom access descriptor.
     ///
@@ -493,7 +564,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If PDFium is built with the XFA module, the application should call [PdfiumLibraryBindings::FPDF_LoadXFA]
     /// function after the PDF document loaded to support XFA fields defined in the `fpdfformfill.h` file.
     #[allow(non_snake_case)]
-    fn FPDF_LoadCustomDocument(
+    unsafe fn FPDF_LoadCustomDocument(
         &self,
         pFileAccess: *mut FPDF_FILEACCESS,
         password: Option<&str>,
@@ -508,9 +579,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `flags`           -   The creating flags.
     ///
-    /// Returns `true` on success, `false` on failure.
+    /// Returns `TRUE` on success, `FALSE` on failure.
     #[allow(non_snake_case)]
-    fn FPDF_SaveAsCopy(
+    unsafe fn FPDF_SaveAsCopy(
         &self,
         document: FPDF_DOCUMENT,
         pFileWrite: *mut FPDF_FILEWRITE,
@@ -529,9 +600,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `fileVersion`     -   The PDF file version. File version: 14 for 1.4,
     ///                          15 for 1.5, etc.
     ///
-    /// Returns `true` on success, `false` on failure.
+    /// Returns `TRUE` on success, `FALSE` on failure.
     #[allow(non_snake_case)]
-    fn FPDF_SaveWithVersion(
+    unsafe fn FPDF_SaveWithVersion(
         &self,
         document: FPDF_DOCUMENT,
         pFileWrite: *mut FPDF_FILEWRITE,
@@ -550,7 +621,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// [PdfiumLibraryBindings::FPDFAvail_Destroy] must be called when done with the
     /// availability provider.
     #[allow(non_snake_case)]
-    fn FPDFAvail_Create(
+    unsafe fn FPDFAvail_Create(
         &self,
         file_avail: *mut FX_FILEAVAIL,
         file: *mut FPDF_FILEACCESS,
@@ -560,7 +631,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `avail` - handle to document availability provider to be destroyed.
     #[allow(non_snake_case)]
-    fn FPDFAvail_Destroy(&self, avail: FPDF_AVAIL);
+    unsafe fn FPDFAvail_Destroy(&self, avail: FPDF_AVAIL);
 
     /// Checks if the document is ready for loading; if not, gets download hints.
     ///
@@ -585,7 +656,8 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Once all data is available, call [PdfiumLibraryBindings::FPDFAvail_GetDocument] to get
     /// a document handle.
     #[allow(non_snake_case)]
-    fn FPDFAvail_IsDocAvail(&self, avail: FPDF_AVAIL, hints: *mut FX_DOWNLOADHINTS) -> c_int;
+    unsafe fn FPDFAvail_IsDocAvail(&self, avail: FPDF_AVAIL, hints: *mut FX_DOWNLOADHINTS)
+        -> c_int;
 
     /// Gets a document from the availability provider.
     ///
@@ -600,7 +672,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// See the comments for [PdfiumLibraryBindings::FPDF_LoadDocument] regarding the encoding
     /// for `password`.
     #[allow(non_snake_case)]
-    fn FPDFAvail_GetDocument(&self, avail: FPDF_AVAIL, password: Option<&str>) -> FPDF_DOCUMENT;
+    unsafe fn FPDFAvail_GetDocument(
+        &self,
+        avail: FPDF_AVAIL,
+        password: Option<&str>,
+    ) -> FPDF_DOCUMENT;
 
     /// Gets the page number for the first available page in a linearized PDF.
     ///
@@ -613,7 +689,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// For non-linearized PDFs, this function will always return zero.
     #[allow(non_snake_case)]
-    fn FPDFAvail_GetFirstPageNum(&self, doc: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDFAvail_GetFirstPageNum(&self, doc: FPDF_DOCUMENT) -> c_int;
 
     /// Checks if `page_index` is ready for loading, if not, get the `FX_DOWNLOADHINTS`.
     ///
@@ -639,7 +715,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// If `hints` is `NULL`, the function just check current availability of specified page.
     #[allow(non_snake_case)]
-    fn FPDFAvail_IsPageAvail(
+    unsafe fn FPDFAvail_IsPageAvail(
         &self,
         avail: FPDF_AVAIL,
         page_index: c_int,
@@ -673,7 +749,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Applications can then perform page loading. It is recommend to call
     /// [PdfiumLibraryBindings::FPDFDOC_InitFormFillEnvironment] when `PDF_FORM_AVAIL` is returned.
     #[allow(non_snake_case)]
-    fn FPDFAvail_IsFormAvail(&self, avail: FPDF_AVAIL, hints: *mut FX_DOWNLOADHINTS) -> c_int;
+    unsafe fn FPDFAvail_IsFormAvail(
+        &self,
+        avail: FPDF_AVAIL,
+        hints: *mut FX_DOWNLOADHINTS,
+    ) -> c_int;
 
     /// Checks whether a document is a linearized PDF.
     ///
@@ -692,19 +772,19 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// than 1kb, it returns `PDF_LINEARIZATION_UNKNOWN` as there is insufficient information
     // to determine if the PDF is linearlized.
     #[allow(non_snake_case)]
-    fn FPDFAvail_IsLinearized(&self, avail: FPDF_AVAIL) -> c_int;
+    unsafe fn FPDFAvail_IsLinearized(&self, avail: FPDF_AVAIL) -> c_int;
 
     /// Closes a loaded PDF page.
     ///
     ///    `page`        -   Handle to the loaded page.
     #[allow(non_snake_case)]
-    fn FPDF_ClosePage(&self, page: FPDF_PAGE);
+    unsafe fn FPDF_ClosePage(&self, page: FPDF_PAGE);
 
     /// Closes a loaded PDF document.
     ///
     ///    `document`    -   Handle to the loaded document.
     #[allow(non_snake_case)]
-    fn FPDF_CloseDocument(&self, document: FPDF_DOCUMENT);
+    unsafe fn FPDF_CloseDocument(&self, document: FPDF_DOCUMENT);
 
     /// Converts the screen coordinates of a point to page coordinates.
     ///
@@ -749,7 +829,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// have exactly same values as you used in the [PdfiumLibraryBindings::FPDF_RenderPage] function call.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDF_DeviceToPage(
+    unsafe fn FPDF_DeviceToPage(
         &self,
         page: FPDF_PAGE,
         start_x: c_int,
@@ -789,13 +869,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `device_y`    -   A pointer to an integer receiving the result Y value in device coordinates.
     ///
-    /// Returns `true` if the conversion succeeds, and `device_x` and `device_y`
+    /// Returns `TRUE` if the conversion succeeds, and `device_x` and `device_y`
     /// successfully receives the converted coordinates.
     ///
     /// Refer to [PdfiumLibraryBindings::FPDF_DeviceToPage] for comments on coordinate systems.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDF_PageToDevice(
+    unsafe fn FPDF_PageToDevice(
         &self,
         page: FPDF_PAGE,
         start_x: c_int,
@@ -821,7 +901,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If the document was created by [PdfiumLibraryBindings::FPDF_CreateNewDocument],
     /// then this function will always fail.
     #[allow(non_snake_case)]
-    fn FPDF_GetFileVersion(&self, doc: FPDF_DOCUMENT, fileVersion: *mut c_int) -> FPDF_BOOL;
+    unsafe fn FPDF_GetFileVersion(&self, doc: FPDF_DOCUMENT, fileVersion: *mut c_int) -> FPDF_BOOL;
 
     /// Returns whether the document's cross reference table is valid or not.
     ///
@@ -833,7 +913,8 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// The return value may change over time as the PDF parser evolves.
     #[allow(non_snake_case)]
-    fn FPDF_DocumentHasValidCrossReferenceTable(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
+    unsafe fn FPDF_DocumentHasValidCrossReferenceTable(&self, document: FPDF_DOCUMENT)
+        -> FPDF_BOOL;
 
     /// Gets the byte offsets of trailer ends.
     ///
@@ -849,7 +930,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// trailer ends in the document. If `length` is less than the returned length,
     /// or `document` or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_GetTrailerEnds(
+    unsafe fn FPDF_GetTrailerEnds(
         &self,
         document: FPDF_DOCUMENT,
         buffer: *mut c_uint,
@@ -864,10 +945,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// for detailed descriptions. If the document is not protected or was unlocked
     /// by the owner, `0xffffffff` will be returned.
     #[allow(non_snake_case)]
-    fn FPDF_GetDocPermissions(&self, document: FPDF_DOCUMENT) -> c_ulong;
+    unsafe fn FPDF_GetDocPermissions(&self, document: FPDF_DOCUMENT) -> c_ulong;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -892,7 +977,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// for detailed descriptions. If the document is not protected, `0xffffffff` will be returned.
     /// Always returns user permissions, even if the document was unlocked by the owner.
     #[allow(non_snake_case)]
-    fn FPDF_GetDocUserPermissions(&self, document: FPDF_DOCUMENT) -> c_ulong;
+    unsafe fn FPDF_GetDocUserPermissions(&self, document: FPDF_DOCUMENT) -> c_ulong;
 
     /// Gets the revision for the security handler.
     ///
@@ -901,7 +986,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the security handler revision number. Please refer to the PDF Reference
     /// for a detailed description. If the document is not protected, `-1` will be returned.
     #[allow(non_snake_case)]
-    fn FPDF_GetSecurityHandlerRevision(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDF_GetSecurityHandlerRevision(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Gets the total number of pages in the document.
     ///
@@ -909,7 +994,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the total number of pages in the document."]
     #[allow(non_snake_case)]
-    fn FPDF_GetPageCount(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDF_GetPageCount(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Loads a page inside the document.
     ///
@@ -922,7 +1007,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The loaded page can be rendered to devices using [PdfiumLibraryBindings::FPDF_RenderPage].
     /// The loaded page can be closed using [PdfiumLibraryBindings::FPDF_ClosePage].
     #[allow(non_snake_case)]
-    fn FPDF_LoadPage(&self, document: FPDF_DOCUMENT, page_index: c_int) -> FPDF_PAGE;
+    unsafe fn FPDF_LoadPage(&self, document: FPDF_DOCUMENT, page_index: c_int) -> FPDF_PAGE;
 
     /// Starts rendering page contents to a device independent bitmap progressively with a
     /// specified color scheme for the content.
@@ -958,7 +1043,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the rendering status. See flags for progressive process status for details.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPageBitmapWithColorScheme_Start(
+    unsafe fn FPDF_RenderPageBitmapWithColorScheme_Start(
         &self,
         bitmap: FPDF_BITMAP,
         page: FPDF_PAGE,
@@ -1001,7 +1086,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the rendering status. See flags for progressive process status for details.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPageBitmap_Start(
+    unsafe fn FPDF_RenderPageBitmap_Start(
         &self,
         bitmap: FPDF_BITMAP,
         page: FPDF_PAGE,
@@ -1024,14 +1109,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the rendering status. See flags for progressive process status for details.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPage_Continue(&self, page: FPDF_PAGE, pause: *mut IFSDK_PAUSE) -> c_int;
+    unsafe fn FPDF_RenderPage_Continue(&self, page: FPDF_PAGE, pause: *mut IFSDK_PAUSE) -> c_int;
 
     /// Releases the resource allocate during page rendering. Needs to be called after finishing
     /// rendering or after cancelling the rendering.
     ///
     ///    `page`        -   Handle to the page, as returned by [PdfiumLibraryBindings::FPDF_LoadPage()].
     #[allow(non_snake_case)]
-    fn FPDF_RenderPage_Close(&self, page: FPDF_PAGE);
+    unsafe fn FPDF_RenderPage_Close(&self, page: FPDF_PAGE);
 
     /// Imports pages into a `FPDF_DOCUMENT`.
     ///
@@ -1053,7 +1138,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// A [vec]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDF_ImportPagesByIndex_vec].
     #[allow(non_snake_case)]
-    fn FPDF_ImportPagesByIndex(
+    unsafe fn FPDF_ImportPagesByIndex(
         &self,
         dest_doc: FPDF_DOCUMENT,
         src_doc: FPDF_DOCUMENT,
@@ -1075,10 +1160,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `index`        - The page index at which to insert the first imported page
     ///                     into `dest_doc`. The first page index is zero.
     ///
-    /// Returns `true` on success. Returns `false` if any pages in `page_indices` are invalid.
+    /// Returns `TRUE` on success. Returns `FALSE` if any pages in `page_indices` are invalid.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDF_ImportPagesByIndex_vec(
+    unsafe fn FPDF_ImportPagesByIndex_vec(
         &self,
         dest_doc: FPDF_DOCUMENT,
         src_doc: FPDF_DOCUMENT,
@@ -1106,10 +1191,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `index`     - The page index at which to insert the first imported page into
     ///                  `dest_doc`. The first page index is zero.
     ///
-    /// Returns `true` on success. Returns `false` if any pages in `pagerange` is invalid
+    /// Returns `TRUE` on success. Returns `FALSE` if any pages in `pagerange` is invalid
     /// or if `pagerange` cannot be read.
     #[allow(non_snake_case)]
-    fn FPDF_ImportPages(
+    unsafe fn FPDF_ImportPages(
         &self,
         dest_doc: FPDF_DOCUMENT,
         src_doc: FPDF_DOCUMENT,
@@ -1134,7 +1219,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// The total number of pages per page = num_pages_on_x_axis * num_pages_on_y_axis.
     #[allow(non_snake_case)]
-    fn FPDF_ImportNPagesToOne(
+    unsafe fn FPDF_ImportNPagesToOne(
         &self,
         src_doc: FPDF_DOCUMENT,
         output_width: c_float,
@@ -1148,7 +1233,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle on success, or `NULL` on failure. Caller owns the newly created object.
     #[allow(non_snake_case)]
-    fn FPDF_NewXObjectFromPage(
+    unsafe fn FPDF_NewXObjectFromPage(
         &self,
         dest_doc: FPDF_DOCUMENT,
         src_doc: FPDF_DOCUMENT,
@@ -1158,13 +1243,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Closes an `FPDF_XOBJECT` handle created by [PdfiumLibraryBindings::FPDF_NewXObjectFromPage].
     /// `FPDF_PAGEOBJECT`s created from the `FPDF_XOBJECT` handle are not affected.
     #[allow(non_snake_case)]
-    fn FPDF_CloseXObject(&self, xobject: FPDF_XOBJECT);
+    unsafe fn FPDF_CloseXObject(&self, xobject: FPDF_XOBJECT);
 
     /// Creates a new form object from an `FPDF_XOBJECT` object.
     ///
     /// Returns a new form object on success, or `NULL` on failure. Caller owns the newly created object.
     #[allow(non_snake_case)]
-    fn FPDF_NewFormObjectFromXObject(&self, xobject: FPDF_XOBJECT) -> FPDF_PAGEOBJECT;
+    unsafe fn FPDF_NewFormObjectFromXObject(&self, xobject: FPDF_XOBJECT) -> FPDF_PAGEOBJECT;
 
     /// Copies the viewer preferences from `src_doc` into `dest_doc`.
     ///
@@ -1172,9 +1257,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `src_doc`  - Document to read the viewer preferences from.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDF_CopyViewerPreferences(
+    unsafe fn FPDF_CopyViewerPreferences(
         &self,
         dest_doc: FPDF_DOCUMENT,
         src_doc: FPDF_DOCUMENT,
@@ -1189,7 +1274,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Note that changing the rotation of the page affects the return value.
     #[allow(non_snake_case)]
-    fn FPDF_GetPageWidthF(&self, page: FPDF_PAGE) -> c_float;
+    unsafe fn FPDF_GetPageWidthF(&self, page: FPDF_PAGE) -> c_float;
 
     /// Gets page width.
     ///
@@ -1207,7 +1292,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         note = "Prefer FPDF_GetPageWidthF() over FPDF_GetPageWidth(). FPDF_GetPageWidth() is deprecated and will likely be removed in a future version of Pdfium."
     )]
     #[allow(non_snake_case)]
-    fn FPDF_GetPageWidth(&self, page: FPDF_PAGE) -> f64;
+    unsafe fn FPDF_GetPageWidth(&self, page: FPDF_PAGE) -> f64;
 
     /// Gets page height.
     ///
@@ -1218,7 +1303,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Note that changing the rotation of the page affects the return value.
     #[allow(non_snake_case)]
-    fn FPDF_GetPageHeightF(&self, page: FPDF_PAGE) -> c_float;
+    unsafe fn FPDF_GetPageHeightF(&self, page: FPDF_PAGE) -> c_float;
 
     /// Gets page height.
     ///
@@ -1236,7 +1321,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         note = "Prefer FPDF_GetPageHeightF() over FPDF_GetPageHeight(). FPDF_GetPageHeight() is deprecated and will likely be removed in a future version of Pdfium."
     )]
     #[allow(non_snake_case)]
-    fn FPDF_GetPageHeight(&self, page: FPDF_PAGE) -> f64;
+    unsafe fn FPDF_GetPageHeight(&self, page: FPDF_PAGE) -> f64;
 
     /// Gets the character index in the `text_page` internal character list.
     ///
@@ -1246,7 +1331,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the index of the character in the internal character list, or `-1` for error.
     #[allow(non_snake_case)]
-    fn FPDFText_GetCharIndexFromTextIndex(
+    unsafe fn FPDFText_GetCharIndexFromTextIndex(
         &self,
         text_page: FPDF_TEXTPAGE,
         nTextIndex: c_int,
@@ -1261,7 +1346,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the index of the text returned from [PdfiumLibraryBindings::FPDFText_GetText],
     /// or `-1` for error.
     #[allow(non_snake_case)]
-    fn FPDFText_GetTextIndexFromCharIndex(
+    unsafe fn FPDFText_GetTextIndexFromCharIndex(
         &self,
         text_page: FPDF_TEXTPAGE,
         nCharIndex: c_int,
@@ -1273,7 +1358,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the total number of signatures in the document on success, or `-1` on error.
     #[allow(non_snake_case)]
-    fn FPDF_GetSignatureCount(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDF_GetSignatureCount(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Gets the nth signature in the document.
     ///
@@ -1285,7 +1370,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// does not take ownership of the returned `FPDF_SIGNATURE`. Instead, it
     /// remains valid until [PdfiumLibraryBindings::FPDF_CloseDocument] is called for the document.
     #[allow(non_snake_case)]
-    fn FPDF_GetSignatureObject(&self, document: FPDF_DOCUMENT, index: c_int) -> FPDF_SIGNATURE;
+    unsafe fn FPDF_GetSignatureObject(
+        &self,
+        document: FPDF_DOCUMENT,
+        index: c_int,
+    ) -> FPDF_SIGNATURE;
 
     /// Gets the contents of a signature object.
     ///
@@ -1301,7 +1390,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// a DER-encoded PKCS#7 binary. If `length` is less than the returned length, or
     /// `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFSignatureObj_GetContents(
+    unsafe fn FPDFSignatureObj_GetContents(
         &self,
         signature: FPDF_SIGNATURE,
         buffer: *mut c_void,
@@ -1322,7 +1411,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// that describes the exact byte range for the digest calculation. If `length` is
     /// less than the returned length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFSignatureObj_GetByteRange(
+    unsafe fn FPDFSignatureObj_GetByteRange(
         &self,
         signature: FPDF_SIGNATURE,
         buffer: *mut c_int,
@@ -1341,9 +1430,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the number of bytes in the encoding name (including the trailing `NUL` character)
     /// on success, or `0` on error. The `buffer` is always encoded in 7-bit ASCII.
     /// If `length` is less than the returned length, or `buffer` is `NULL`, `buffer` will
-    // not be modified.
+    /// not be modified.
     #[allow(non_snake_case)]
-    fn FPDFSignatureObj_GetSubFilter(
+    unsafe fn FPDFSignatureObj_GetSubFilter(
         &self,
         signature: FPDF_SIGNATURE,
         buffer: *mut c_char,
@@ -1364,7 +1453,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// string is terminated by a UTF16 `NUL` character. If `length` is less than the
     /// returned length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFSignatureObj_GetReason(
+    unsafe fn FPDFSignatureObj_GetReason(
         &self,
         signature: FPDF_SIGNATURE,
         buffer: *mut c_void,
@@ -1388,7 +1477,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// precision is seconds, with timezone information. This value should be used
     /// only when the time of signing is not available in the PKCS#7 binary signature.
     #[allow(non_snake_case)]
-    fn FPDFSignatureObj_GetTime(
+    unsafe fn FPDFSignatureObj_GetTime(
         &self,
         signature: FPDF_SIGNATURE,
         buffer: *mut c_char,
@@ -1412,7 +1501,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                      annotation creation, deletion, and modification; other changes
     ///                      invalidate the signature.
     #[allow(non_snake_case)]
-    fn FPDFSignatureObj_GetDocMDPPermission(&self, signature: FPDF_SIGNATURE) -> c_uint;
+    unsafe fn FPDFSignatureObj_GetDocMDPPermission(&self, signature: FPDF_SIGNATURE) -> c_uint;
 
     /// Gets the structure tree for a page.
     ///
@@ -1423,14 +1512,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// The handle should be released before `page` is released.
     #[allow(non_snake_case)]
-    fn FPDF_StructTree_GetForPage(&self, page: FPDF_PAGE) -> FPDF_STRUCTTREE;
+    unsafe fn FPDF_StructTree_GetForPage(&self, page: FPDF_PAGE) -> FPDF_STRUCTTREE;
 
     /// Releases a resource allocated by [PdfiumLibraryBindings::FPDF_StructTree_GetForPage].
     ///
     ///   `struct_tree` -   Handle to the structure tree, as returned by
     ///                     [PdfiumLibraryBindings::FPDF_StructTree_GetForPage].
     #[allow(non_snake_case)]
-    fn FPDF_StructTree_Close(&self, struct_tree: FPDF_STRUCTTREE);
+    unsafe fn FPDF_StructTree_Close(&self, struct_tree: FPDF_STRUCTTREE);
 
     /// Counts the number of children for the structure tree.
     ///
@@ -1439,7 +1528,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Return value: the number of children, or -1 on error.
     #[allow(non_snake_case)]
-    fn FPDF_StructTree_CountChildren(&self, struct_tree: FPDF_STRUCTTREE) -> c_int;
+    unsafe fn FPDF_StructTree_CountChildren(&self, struct_tree: FPDF_STRUCTTREE) -> c_int;
 
     /// Gets a child in the structure tree.
     ///
@@ -1453,7 +1542,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// The `index` must be less than the [PdfiumLibraryBindings::FPDF_StructTree_CountChildren] return value.
     #[allow(non_snake_case)]
-    fn FPDF_StructTree_GetChildAtIndex(
+    unsafe fn FPDF_StructTree_GetChildAtIndex(
         &self,
         struct_tree: FPDF_STRUCTTREE,
         index: c_int,
@@ -1474,7 +1563,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetAltText(
+    unsafe fn FPDF_StructElement_GetAltText(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1496,7 +1585,36 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetActualText(
+    unsafe fn FPDF_StructElement_GetActualText(
+        &self,
+        struct_element: FPDF_STRUCTELEMENT,
+        buffer: *mut c_void,
+        buflen: c_ulong,
+    ) -> c_ulong;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763"
+    ))]
+    /// Gets the expansion of an abbreviation or acronym for a given element.
+    ///
+    ///    `struct_element` -   Handle to the struct element.
+    ///
+    ///    `buffer`         -   A buffer for output the expansion text. May be `NULL`.
+    ///
+    ///    `buflen`         -   The length of the buffer, in bytes. May be `0`.
+    ///
+    /// Returns the number of bytes in the expansion text, including the terminating `NUL` character.
+    /// The number of bytes is returned regardless of the `buffer` and `buflen` parameters.
+    ///
+    /// Regardless of the platform, the `buffer` is always in UTF-16LE encoding. The string
+    /// is terminated by a UTF16 `NUL` character. If `buflen` is less than the required length,
+    /// or `buffer` is `NULL`, `buffer` will not be modified.
+    #[allow(non_snake_case)]
+    unsafe fn FPDF_StructElement_GetExpansion(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1519,7 +1637,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetID(
+    unsafe fn FPDF_StructElement_GetID(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1542,7 +1660,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetLang(
+    unsafe fn FPDF_StructElement_GetLang(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1567,7 +1685,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetStringAttribute(
+    unsafe fn FPDF_StructElement_GetStringAttribute(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         attr_name: &str,
@@ -1585,7 +1703,37 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// extract more marked content IDs out of `struct_element`. This API may be deprecated
     /// in the future.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetMarkedContentID(&self, struct_element: FPDF_STRUCTELEMENT) -> c_int;
+    unsafe fn FPDF_StructElement_GetMarkedContentID(
+        &self,
+        struct_element: FPDF_STRUCTELEMENT,
+    ) -> c_int;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets the raw value of the `/S` entry for a given element.
+    ///
+    ///    `struct_element` -   Handle to the struct element.
+    ///
+    ///    `buffer`         -   A `FPDF_WCHAR` buffer for output text. May be `NULL`.
+    ///
+    ///    `buflen`         -   The length of the buffer. May be `0`.
+    ///
+    /// Returns the number of bytes in the text, including the terminating `NUL` character.
+    /// The number of bytes is returned regardless of the `buffer` and `buflen` parameters.
+    ///
+    /// Regardless of the platform, the `buffer` is always in UTF-16LE encoding. The string is
+    /// terminated by a UTF16 `NUL` character. If `buflen` is less than the required length,
+    /// or if `buffer` is `NULL`, `buffer` will not be modified.
+    #[allow(non_snake_case)]
+    unsafe fn FPDF_StructElement_GetRawType(
+        &self,
+        struct_element: FPDF_STRUCTELEMENT,
+        buffer: *mut FPDF_WCHAR,
+        buflen: usize,
+    ) -> c_ulong;
 
     /// Gets the type (/S) for a given element.
     ///
@@ -1603,7 +1751,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetType(
+    unsafe fn FPDF_StructElement_GetType(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1626,7 +1774,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetObjType(
+    unsafe fn FPDF_StructElement_GetObjType(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1648,7 +1796,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetTitle(
+    unsafe fn FPDF_StructElement_GetTitle(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut c_void,
@@ -1661,7 +1809,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of children, or -1 on error.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_CountChildren(&self, struct_element: FPDF_STRUCTELEMENT) -> c_int;
+    unsafe fn FPDF_StructElement_CountChildren(&self, struct_element: FPDF_STRUCTELEMENT) -> c_int;
 
     /// Gets a child in the structure element.
     ///
@@ -1677,7 +1825,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The `index` must be less than the [PdfiumLibraryBindings::FPDF_StructElement_CountChildren]
     /// return value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetChildAtIndex(
+    unsafe fn FPDF_StructElement_GetChildAtIndex(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         index: c_int,
@@ -1685,6 +1833,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -1721,7 +1873,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The `index` must be less than the [PdfiumLibraryBindings::FPDF_StructElement_CountChildren]
     /// return value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetChildMarkedContentID(
+    unsafe fn FPDF_StructElement_GetChildMarkedContentID(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         index: c_int,
@@ -1735,7 +1887,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// If structure element is StructTreeRoot, then this function will return `NULL`.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetParent(
+    unsafe fn FPDF_StructElement_GetParent(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
     ) -> FPDF_STRUCTELEMENT;
@@ -1746,7 +1898,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of attributes, or -1 on error.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetAttributeCount(&self, struct_element: FPDF_STRUCTELEMENT) -> c_int;
+    unsafe fn FPDF_StructElement_GetAttributeCount(
+        &self,
+        struct_element: FPDF_STRUCTELEMENT,
+    ) -> c_int;
 
     /// Gets an attribute object in the structure element.
     ///
@@ -1763,7 +1918,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The `index` must be less than the [PdfiumLibraryBindings::FPDF_StructElement_GetAttributeCount]
     /// return value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetAttributeAtIndex(
+    unsafe fn FPDF_StructElement_GetAttributeAtIndex(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         index: c_int,
@@ -1775,7 +1930,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of attributes, or -1 on error.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetCount(&self, struct_attribute: FPDF_STRUCTELEMENT_ATTR) -> c_int;
+    unsafe fn FPDF_StructElement_Attr_GetCount(
+        &self,
+        struct_attribute: FPDF_STRUCTELEMENT_ATTR,
+    ) -> c_int;
 
     /// Gets the name of an attribute in a structure element attribute map.
     ///
@@ -1794,9 +1952,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                          minimum buffer size to contain the key. Not
     ///                          filled if `FALSE` is returned.
     ///
-    /// Returns `true` if the operation was successful.
+    /// Returns `TRUE` if the operation was successful.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetName(
+    unsafe fn FPDF_StructElement_Attr_GetName(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         index: c_int,
@@ -1807,6 +1965,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -1830,7 +1992,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// The handle remains valid as long as `struct_attribute` remains valid.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetValue(
+    unsafe fn FPDF_StructElement_Attr_GetValue(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         name: &str,
@@ -1857,7 +2019,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the type of the value, or `FPDF_OBJECT_UNKNOWN` in case of failure.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetType(
+    unsafe fn FPDF_StructElement_Attr_GetType(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         name: &str,
@@ -1865,6 +2027,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -1884,7 +2050,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the type of the value, or `FPDF_OBJECT_UNKNOWN` in case of failure. Note that
     /// this will never return `FPDF_OBJECT_REFERENCE`, as references are always dereferenced.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetType(
+    unsafe fn FPDF_StructElement_Attr_GetType(
         &self,
         value: FPDF_STRUCTELEMENT_ATTR_VALUE,
     ) -> FPDF_OBJECT_TYPE;
@@ -1913,9 +2079,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `out_value`          - A pointer to variable that will receive the
     ///                          value. Not filled if `FALSE` is returned.
     ///
-    /// Returns `true` if the name maps to a boolean value.
+    /// Returns `TRUE` if the name maps to a boolean value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetBooleanValue(
+    unsafe fn FPDF_StructElement_Attr_GetBooleanValue(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         name: &str,
@@ -1924,6 +2090,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -1945,9 +2115,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `out_value` - A pointer to variable that will receive the value. Not
     ///                 filled if false is returned.
     ///
-    /// Returns `true` if the attribute maps to a boolean value.
+    /// Returns `TRUE` if the attribute maps to a boolean value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetBooleanValue(
+    unsafe fn FPDF_StructElement_Attr_GetBooleanValue(
         &self,
         value: FPDF_STRUCTELEMENT_ATTR_VALUE,
         out_value: *mut FPDF_BOOL,
@@ -1977,17 +2147,21 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `out_value`          - A pointer to variable that will receive the
     ///                          value. Not filled if `FALSE` is returned.
     ///
-    /// Returns `true` if the name maps to a number value.
+    /// Returns `TRUE` if the name maps to a number value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetNumberValue(
+    unsafe fn FPDF_StructElement_Attr_GetNumberValue(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         name: &str,
-        out_value: *mut f32,
+        out_value: *mut c_float,
     ) -> FPDF_BOOL;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -2009,12 +2183,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `out_value` - A pointer to variable that will receive the value. Not
     ///                 filled if false is returned.
     ///
-    /// Returns `true` if the attribute maps to a number value.
+    /// Returns `TRUE` if the attribute maps to a number value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetNumberValue(
+    unsafe fn FPDF_StructElement_Attr_GetNumberValue(
         &self,
         value: FPDF_STRUCTELEMENT_ATTR_VALUE,
-        out_value: *mut f32,
+        out_value: *mut c_float,
     ) -> FPDF_BOOL;
 
     #[cfg(any(
@@ -2050,9 +2224,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                          minimum buffer size to contain the key. Not
     ///                          filled if `false` is returned.
     ///
-    /// Returns `true` if the name maps to a string value.
+    /// Returns `TRUE` if the name maps to a string value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetStringValue(
+    unsafe fn FPDF_StructElement_Attr_GetStringValue(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         name: &str,
@@ -2063,6 +2237,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -2092,9 +2270,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                  buffer size to contain the key. Not filled if `false` is
     ///                  returned.
     ///
-    /// Returns `true` if the attribute maps to a string value.
+    /// Returns `TRUE` if the attribute maps to a string value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetStringValue(
+    unsafe fn FPDF_StructElement_Attr_GetStringValue(
         &self,
         value: FPDF_STRUCTELEMENT_ATTR_VALUE,
         buffer: *mut c_void,
@@ -2135,7 +2313,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `TRUE` if the name maps to a string value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetBlobValue(
+    unsafe fn FPDF_StructElement_Attr_GetBlobValue(
         &self,
         struct_attribute: FPDF_STRUCTELEMENT_ATTR,
         name: &str,
@@ -2146,6 +2324,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -2172,9 +2354,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `out_buflen` - A pointer to variable that will receive the minimum buffer size
     ///                  to contain the key. Not filled if `false` is returned.
     ///
-    /// Returns `true` if the attribute maps to a string value.
+    /// Returns `TRUE` if the attribute maps to a string value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetBlobValue(
+    unsafe fn FPDF_StructElement_Attr_GetBlobValue(
         &self,
         value: FPDF_STRUCTELEMENT_ATTR_VALUE,
         buffer: *mut c_void,
@@ -2184,6 +2366,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -2202,10 +2388,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of children, or -1 on error.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_CountChildren(&self, value: FPDF_STRUCTELEMENT_ATTR_VALUE) -> c_int;
+    unsafe fn FPDF_StructElement_Attr_CountChildren(
+        &self,
+        value: FPDF_STRUCTELEMENT_ATTR_VALUE,
+    ) -> c_int;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -2229,7 +2422,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The `index` must be less than the [PdfiumLibraryBindings::FPDF_StructElement_Attr_CountChildren]
     /// return value.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_Attr_GetChildAtIndex(
+    unsafe fn FPDF_StructElement_Attr_GetChildAtIndex(
         &self,
         value: FPDF_STRUCTELEMENT_ATTR_VALUE,
         index: c_int,
@@ -2241,7 +2434,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the count of marked content ids or -1 if none exists.
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetMarkedContentIdCount(
+    unsafe fn FPDF_StructElement_GetMarkedContentIdCount(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
     ) -> c_int;
@@ -2259,7 +2452,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// This function will likely supersede [PdfiumLibraryBindings::FPDF_StructElement_GetMarkedContentID].
     #[allow(non_snake_case)]
-    fn FPDF_StructElement_GetMarkedContentIdAtIndex(
+    unsafe fn FPDF_StructElement_GetMarkedContentIdAtIndex(
         &self,
         struct_element: FPDF_STRUCTELEMENT,
         index: c_int,
@@ -2282,7 +2475,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The page should be closed with [PdfiumLibraryBindings::FPDF_ClosePage()] when finished as
     /// with any other page in the document.
     #[allow(non_snake_case)]
-    fn FPDFPage_New(
+    unsafe fn FPDFPage_New(
         &self,
         document: FPDF_DOCUMENT,
         page_index: c_int,
@@ -2296,10 +2489,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `page_index` - the index of the page to delete.
     #[allow(non_snake_case)]
-    fn FPDFPage_Delete(&self, document: FPDF_DOCUMENT, page_index: c_int);
+    unsafe fn FPDFPage_Delete(&self, document: FPDF_DOCUMENT, page_index: c_int);
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -2344,7 +2541,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// >
     /// >  Move(doc, [2, 2], 2, 0); // returns `false` because [2, 2] contains duplicates.
     #[allow(non_snake_case)]
-    fn FPDF_MovePages(
+    unsafe fn FPDF_MovePages(
         &self,
         document: FPDF_DOCUMENT,
         page_indices: *const c_int,
@@ -2366,7 +2563,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `3` - Rotated 270 degrees clockwise.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetRotation(&self, page: FPDF_PAGE) -> c_int;
+    unsafe fn FPDFPage_GetRotation(&self, page: FPDF_PAGE) -> c_int;
 
     /// Sets rotation for `page`.
     ///
@@ -2382,7 +2579,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///              3 - Rotated 270 degrees clockwise.
     #[allow(non_snake_case)]
-    fn FPDFPage_SetRotation(&self, page: FPDF_PAGE, rotate: c_int);
+    unsafe fn FPDFPage_SetRotation(&self, page: FPDF_PAGE, rotate: c_int);
 
     /// Gets the bounding box of the page. This is the intersection between
     /// its media box and its crop box.
@@ -2394,7 +2591,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `true` on success.
     #[allow(non_snake_case)]
-    fn FPDF_GetPageBoundingBox(&self, page: FPDF_PAGE, rect: *mut FS_RECTF) -> FPDF_BOOL;
+    unsafe fn FPDF_GetPageBoundingBox(&self, page: FPDF_PAGE, rect: *mut FS_RECTF) -> FPDF_BOOL;
 
     /// Gets the size of the page at the given index.
     ///
@@ -2406,7 +2603,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns non-zero value for success, `0` for error (document or page not found).
     #[allow(non_snake_case)]
-    fn FPDF_GetPageSizeByIndexF(
+    unsafe fn FPDF_GetPageSizeByIndexF(
         &self,
         document: FPDF_DOCUMENT,
         page_index: c_int,
@@ -2428,7 +2625,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Note: prefer [PdfiumLibraryBindings::FPDF_GetPageSizeByIndexF]. This function
     /// will be deprecated in the future.
     #[allow(non_snake_case)]
-    fn FPDF_GetPageSizeByIndex(
+    unsafe fn FPDF_GetPageSizeByIndex(
         &self,
         document: FPDF_DOCUMENT,
         page_index: c_int,
@@ -2451,7 +2648,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// On success, returns `true` and writes to the out parameters. Otherwise returns `false`
     /// and leaves the out parameters unmodified.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetMediaBox(
+    unsafe fn FPDFPage_GetMediaBox(
         &self,
         page: FPDF_PAGE,
         left: *mut c_float,
@@ -2475,7 +2672,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// On success, returns `true` and writes to the out parameters. Otherwise returns `false`
     /// and leaves the out parameters unmodified.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetCropBox(
+    unsafe fn FPDFPage_GetCropBox(
         &self,
         page: FPDF_PAGE,
         left: *mut c_float,
@@ -2499,7 +2696,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// On success, returns `true` and writes to the out parameters. Otherwise returns `false`
     /// and leaves the out parameters unmodified.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetBleedBox(
+    unsafe fn FPDFPage_GetBleedBox(
         &self,
         page: FPDF_PAGE,
         left: *mut c_float,
@@ -2523,7 +2720,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// On success, returns `true` and writes to the out parameters. Otherwise returns `false`
     /// and leaves the out parameters unmodified.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetTrimBox(
+    unsafe fn FPDFPage_GetTrimBox(
         &self,
         page: FPDF_PAGE,
         left: *mut c_float,
@@ -2547,7 +2744,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// On success, returns `true` and writes to the out parameters. Otherwise returns `false`
     /// and leaves the out parameters unmodified.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetArtBox(
+    unsafe fn FPDFPage_GetArtBox(
         &self,
         page: FPDF_PAGE,
         left: *mut c_float,
@@ -2568,7 +2765,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`    - The top of the rectangle.
     #[allow(non_snake_case)]
-    fn FPDFPage_SetMediaBox(
+    unsafe fn FPDFPage_SetMediaBox(
         &self,
         page: FPDF_PAGE,
         left: c_float,
@@ -2589,7 +2786,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`    - The top of the rectangle.
     #[allow(non_snake_case)]
-    fn FPDFPage_SetCropBox(
+    unsafe fn FPDFPage_SetCropBox(
         &self,
         page: FPDF_PAGE,
         left: c_float,
@@ -2610,7 +2807,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`    - The top of the rectangle.
     #[allow(non_snake_case)]
-    fn FPDFPage_SetBleedBox(
+    unsafe fn FPDFPage_SetBleedBox(
         &self,
         page: FPDF_PAGE,
         left: c_float,
@@ -2631,7 +2828,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`    - The top of the rectangle.
     #[allow(non_snake_case)]
-    fn FPDFPage_SetTrimBox(
+    unsafe fn FPDFPage_SetTrimBox(
         &self,
         page: FPDF_PAGE,
         left: c_float,
@@ -2652,7 +2849,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`    - The top of the rectangle.
     #[allow(non_snake_case)]
-    fn FPDFPage_SetArtBox(
+    unsafe fn FPDFPage_SetArtBox(
         &self,
         page: FPDF_PAGE,
         left: c_float,
@@ -2676,7 +2873,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `clipRect`    - Clipping rectangle.
     #[allow(non_snake_case)]
-    fn FPDFPage_TransFormWithClip(
+    unsafe fn FPDFPage_TransFormWithClip(
         &self,
         page: FPDF_PAGE,
         matrix: *const FS_MATRIX,
@@ -2700,7 +2897,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `f`  - The coefficient "f" of the matrix.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFPageObj_TransformClipPath(
+    unsafe fn FPDFPageObj_TransformClipPath(
         &self,
         page_object: FPDF_PAGEOBJECT,
         a: f64,
@@ -2720,7 +2917,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// take ownership of the returned `FPDF_CLIPPATH`. Instead, it remains valid until
     /// [PdfiumLibraryBindings::FPDF_ClosePage] is called for the page containing `page_object`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetClipPath(&self, page_object: FPDF_PAGEOBJECT) -> FPDF_CLIPPATH;
+    unsafe fn FPDFPageObj_GetClipPath(&self, page_object: FPDF_PAGEOBJECT) -> FPDF_CLIPPATH;
 
     /// Gets the number of paths inside `clip_path`.
     ///
@@ -2728,7 +2925,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of objects in `clip_path`, or `-1` on failure.
     #[allow(non_snake_case)]
-    fn FPDFClipPath_CountPaths(&self, clip_path: FPDF_CLIPPATH) -> c_int;
+    unsafe fn FPDFClipPath_CountPaths(&self, clip_path: FPDF_CLIPPATH) -> c_int;
 
     /// Gets the number of segments inside one path of `clip_path`.
     ///
@@ -2738,7 +2935,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of segments, or `-1` on failure.
     #[allow(non_snake_case)]
-    fn FPDFClipPath_CountPathSegments(&self, clip_path: FPDF_CLIPPATH, path_index: c_int) -> c_int;
+    unsafe fn FPDFClipPath_CountPathSegments(
+        &self,
+        clip_path: FPDF_CLIPPATH,
+        path_index: c_int,
+    ) -> c_int;
 
     /// Gets a specific segment in a specific path of `clip_path`.
     ///
@@ -2752,7 +2953,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// take ownership of the returned `FPDF_PATHSEGMENT`. Instead, it remains valid
     /// until [PdfiumLibraryBindings::FPDF_ClosePage] is called for the page containing `clip_path`.
     #[allow(non_snake_case)]
-    fn FPDFClipPath_GetPathSegment(
+    unsafe fn FPDFClipPath_GetPathSegment(
         &self,
         clip_path: FPDF_CLIPPATH,
         path_index: c_int,
@@ -2772,13 +2973,19 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`    - The top of the clip box.
     #[allow(non_snake_case)]
-    fn FPDF_CreateClipPath(&self, left: f32, bottom: f32, right: f32, top: f32) -> FPDF_CLIPPATH;
+    unsafe fn FPDF_CreateClipPath(
+        &self,
+        left: c_float,
+        bottom: c_float,
+        right: c_float,
+        top: c_float,
+    ) -> FPDF_CLIPPATH;
 
     /// Destroys a clip path.
     ///
     ///    `clipPath` - A handle to the clip path. It will be invalid after this call.
     #[allow(non_snake_case)]
-    fn FPDF_DestroyClipPath(&self, clipPath: FPDF_CLIPPATH);
+    unsafe fn FPDF_DestroyClipPath(&self, clipPath: FPDF_CLIPPATH);
 
     /// Clips the page content. Content outside the clipping region will become invisible.
     ///
@@ -2789,7 +2996,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `clipPath`    - A handle to the clip path. The caller does not take ownership.
     #[allow(non_snake_case)]
-    fn FPDFPage_InsertClipPath(&self, page: FPDF_PAGE, clipPath: FPDF_CLIPPATH);
+    unsafe fn FPDFPage_InsertClipPath(&self, page: FPDF_PAGE, clipPath: FPDF_CLIPPATH);
 
     /// Checks if `page` contains transparency.
     ///
@@ -2797,7 +3004,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `true` if `page` contains transparency.
     #[allow(non_snake_case)]
-    fn FPDFPage_HasTransparency(&self, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FPDFPage_HasTransparency(&self, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Generates the content of `page`. Before you save `page` to a file or reload `page`,
     /// you must call this function or any changes to `page` will be lost.
@@ -2806,7 +3013,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `true` on success.
     #[allow(non_snake_case)]
-    fn FPDFPage_GenerateContent(&self, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FPDFPage_GenerateContent(&self, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Transforms all annotations in `page`.
     ///
@@ -2833,7 +3040,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// and can be used to scale, rotate, shear, and translate the `page` annotations.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFPage_TransformAnnots(
+    unsafe fn FPDFPage_TransformAnnots(
         &self,
         page: FPDF_PAGE,
         a: f64,
@@ -2870,7 +3077,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// to fill the bitmap using any color. If the OS allows it, this function can allocate
     /// up to 4 GB of memory.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_Create(&self, width: c_int, height: c_int, alpha: c_int) -> FPDF_BITMAP;
+    unsafe fn FPDFBitmap_Create(&self, width: c_int, height: c_int, alpha: c_int) -> FPDF_BITMAP;
 
     /// Creates a device independent bitmap (FXDIB).
     ///
@@ -2906,7 +3113,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// It is recommended to use [PdfiumLibraryBindings::FPDFBitmap_GetStride to get the stride
     /// value.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_CreateEx(
+    unsafe fn FPDFBitmap_CreateEx(
         &self,
         width: c_int,
         height: c_int,
@@ -2925,7 +3132,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Only formats supported by [PdfiumLibraryBindings::FPDFBitmap_CreateEx] are supported by this
     /// function; see the list of such formats above.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetFormat(&self, bitmap: FPDF_BITMAP) -> c_int;
+    unsafe fn FPDFBitmap_GetFormat(&self, bitmap: FPDF_BITMAP) -> c_int;
 
     #[cfg(any(
         feature = "pdfium_6611",
@@ -2966,7 +3173,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// with the source color, instead the background will be replaced by the source color
     /// and the alpha. If the alpha channel is not used, the alpha parameter is ignored.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_FillRect(
+    unsafe fn FPDFBitmap_FillRect(
         &self,
         bitmap: FPDF_BITMAP,
         left: c_int,
@@ -2978,6 +3185,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -3010,7 +3221,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// with the source color, instead the background will be replaced by the source color
     /// and the alpha. If the alpha channel is not used, the alpha parameter is ignored.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_FillRect(
+    unsafe fn FPDFBitmap_FillRect(
         &self,
         bitmap: FPDF_BITMAP,
         left: c_int,
@@ -3050,16 +3261,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Use [PdfiumLibraryBindings::FPDFBitmap_GetFormat] to find out the format of the data.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetBuffer(&self, bitmap: FPDF_BITMAP) -> *mut c_void;
-
-    // TODO: AJRC - 27/11/24 - remove deprecated item as part of #36
-    #[deprecated(
-        since = "0.8.27",
-        note = "The WASM implementation of FPDFBitmap_GetBuffer() cannot be made memory-safe. Prefer FPDFBitmap_GetBuffer_as_vec() or FPDFBitmap_GetBuffer_as_array() instead."
-    )]
-    #[cfg(target_arch = "wasm32")]
-    #[allow(non_snake_case)]
-    fn FPDFBitmap_GetBuffer(&self, bitmap: FPDF_BITMAP) -> *const c_void;
+    unsafe fn FPDFBitmap_GetBuffer(&self, bitmap: FPDF_BITMAP) -> *mut c_void;
 
     #[cfg(not(target_arch = "wasm32"))]
     /// This function is not part of the Pdfium API. It is provided by `pdfium-render` as an
@@ -3071,9 +3273,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// does not have the same length as the bitmap's current buffer then the current buffer
     /// will be unchanged and a value of `false` will be returned.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_SetBuffer(&self, bitmap: FPDF_BITMAP, buffer: &[u8]) -> bool {
-        let buffer_length =
-            (self.FPDFBitmap_GetStride(bitmap) * self.FPDFBitmap_GetHeight(bitmap)) as usize;
+    unsafe fn FPDFBitmap_SetBuffer(&self, bitmap: FPDF_BITMAP, buffer: &[u8]) -> bool {
+        let buffer_length = bitmap_buffer_len(
+            self.FPDFBitmap_GetStride(bitmap),
+            self.FPDFBitmap_GetHeight(bitmap),
+        );
 
         if buffer.len() != buffer_length {
             return false;
@@ -3099,7 +3303,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// does not have the same length as the bitmap's current buffer then the current buffer
     /// will be unchanged and a value of `false` will be returned.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_SetBuffer(&self, bitmap: FPDF_BITMAP, buffer: &[u8]) -> bool;
+    unsafe fn FPDFBitmap_SetBuffer(&self, bitmap: FPDF_BITMAP, buffer: &[u8]) -> bool;
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Gets the data buffer of a bitmap as a Rust slice.
@@ -3113,12 +3317,19 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Use [PdfiumLibraryBindings::FPDFBitmap_GetFormat] to find out the format of the data.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetBuffer_as_slice(&self, bitmap: FPDF_BITMAP) -> &[u8] {
+    unsafe fn FPDFBitmap_GetBuffer_as_slice(&self, bitmap: FPDF_BITMAP) -> &[u8] {
         let buffer = self.FPDFBitmap_GetBuffer(bitmap);
 
-        let len = self.FPDFBitmap_GetStride(bitmap) * self.FPDFBitmap_GetHeight(bitmap);
+        let len = bitmap_buffer_len(
+            self.FPDFBitmap_GetStride(bitmap),
+            self.FPDFBitmap_GetHeight(bitmap),
+        );
 
-        unsafe { std::slice::from_raw_parts(buffer as *const u8, len as usize) }
+        if len == 0 || buffer.is_null() {
+            return &[];
+        }
+
+        unsafe { std::slice::from_raw_parts(buffer as *const u8, len) }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3149,7 +3360,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// to the returned [Vec] back to the originating bitmap.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetBuffer_as_vec(&self, bitmap: FPDF_BITMAP) -> Vec<u8> {
+    unsafe fn FPDFBitmap_GetBuffer_as_vec(&self, bitmap: FPDF_BITMAP) -> Vec<u8> {
         Vec::from(self.FPDFBitmap_GetBuffer_as_slice(bitmap))
     }
 
@@ -3169,21 +3380,8 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// to the returned [Vec] back to the originating bitmap.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetBuffer_as_vec(&self, bitmap: FPDF_BITMAP) -> Vec<u8> {
+    unsafe fn FPDFBitmap_GetBuffer_as_vec(&self, bitmap: FPDF_BITMAP) -> Vec<u8> {
         self.FPDFBitmap_GetBuffer_as_array(bitmap).to_vec()
-    }
-
-    // TODO: AJRC - 27/11/24 - remove deprecated item as part of #36
-    #[deprecated(
-        since = "0.8.27",
-        note = "This function has been renamed to better reflect its purpose. Prefer FPDFBitmap_GetBuffer_as_array() instead."
-    )]
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)]
-    #[inline]
-    #[allow(non_snake_case)]
-    fn FPDFBitmap_GetArray(&self, bitmap: FPDF_BITMAP) -> js_sys::Uint8Array {
-        self.FPDFBitmap_GetBuffer_as_array(bitmap)
     }
 
     #[allow(non_snake_case)]
@@ -3207,7 +3405,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Use [PdfiumLibraryBindings::FPDFBitmap_GetFormat] to find out the format of the data.
     ///
     /// Changes made to the returned array will directly mutate the pixel data of the bitmap.
-    fn FPDFBitmap_GetBuffer_as_array(&self, bitmap: FPDF_BITMAP) -> js_sys::Uint8Array;
+    unsafe fn FPDFBitmap_GetBuffer_as_array(&self, bitmap: FPDF_BITMAP) -> js_sys::Uint8Array;
 
     #[cfg(doc)]
     /// This function is not part of the Pdfium API. It is provided by `pdfium-render` as a
@@ -3229,7 +3427,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Use [PdfiumLibraryBindings::FPDFBitmap_GetFormat] to find out the format of the data.
     ///
     /// Changes made to the returned array will directly mutate the pixel data of the bitmap.
-    fn FPDFBitmap_GetBuffer_as_array(&self, bitmap: FPDF_BITMAP) -> Uint8Array {}
+    unsafe fn FPDFBitmap_GetBuffer_as_array(&self, bitmap: FPDF_BITMAP) -> Uint8Array {}
 
     /// Gets the width of a bitmap.
     ///
@@ -3238,7 +3436,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the width of the bitmap in pixels.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetWidth(&self, bitmap: FPDF_BITMAP) -> c_int;
+    unsafe fn FPDFBitmap_GetWidth(&self, bitmap: FPDF_BITMAP) -> c_int;
 
     /// Gets the height of a bitmap.
     ///
@@ -3247,7 +3445,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the height of the bitmap in pixels.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetHeight(&self, bitmap: FPDF_BITMAP) -> c_int;
+    unsafe fn FPDFBitmap_GetHeight(&self, bitmap: FPDF_BITMAP) -> c_int;
 
     /// Gets the number of bytes for each line in the bitmap buffer.
     ///
@@ -3258,7 +3456,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// The stride may be more than `width * number of bytes per pixel`.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_GetStride(&self, bitmap: FPDF_BITMAP) -> c_int;
+    unsafe fn FPDFBitmap_GetStride(&self, bitmap: FPDF_BITMAP) -> c_int;
 
     /// Destroys a bitmap and releases all related buffers.
     ///
@@ -3268,7 +3466,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// This function will not destroy any external buffers provided when
     /// the bitmap was created.
     #[allow(non_snake_case)]
-    fn FPDFBitmap_Destroy(&self, bitmap: FPDF_BITMAP);
+    unsafe fn FPDFBitmap_Destroy(&self, bitmap: FPDF_BITMAP);
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "pdfium_use_win32")]
@@ -3295,7 +3493,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `flags`       -   0 for normal display, or combination of flags defined above.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPage(
+    unsafe fn FPDF_RenderPage(
         &self,
         dc: windows::Win32::Graphics::Gdi::HDC,
         page: FPDF_PAGE,
@@ -3331,7 +3529,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `flags`       -   0 for normal display, or combination of flags defined above.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPage(
+    unsafe fn FPDF_RenderPage(
         &self,
         dc: HDC,
         page: FPDF_PAGE,
@@ -3372,7 +3570,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                      user-interaction, which are all annotations except widget and popup annotations.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDF_RenderPageBitmap(
+    unsafe fn FPDF_RenderPageBitmap(
         &self,
         bitmap: FPDF_BITMAP,
         page: FPDF_PAGE,
@@ -3404,7 +3602,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Note that behavior is undefined if det of `matrix` is 0.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPageBitmapWithMatrix(
+    unsafe fn FPDF_RenderPageBitmapWithMatrix(
         &self,
         bitmap: FPDF_BITMAP,
         page: FPDF_PAGE,
@@ -3424,7 +3622,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `size_y`      -   Vertical size (in pixels) for displaying the page.
     #[allow(non_snake_case)]
-    fn FPDF_RenderPageSkia(
+    unsafe fn FPDF_RenderPageSkia(
         &self,
         canvas: FPDF_SKIA_CANVAS,
         page: FPDF_PAGE,
@@ -3463,9 +3661,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `subtype`   - the subtype to be checked.
     ///
-    /// Returns `true` if this subtype supported.
+    /// Returns `TRUE` if this subtype supported.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_IsSupportedSubtype(&self, subtype: FPDF_ANNOTATION_SUBTYPE) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_IsSupportedSubtype(&self, subtype: FPDF_ANNOTATION_SUBTYPE) -> FPDF_BOOL;
 
     /// Creates an annotation in `page` of the subtype `subtype`. If the specified
     /// subtype is illegal or unsupported, then a new annotation will not be created.
@@ -3478,7 +3676,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the new annotation object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPage_CreateAnnot(
+    unsafe fn FPDFPage_CreateAnnot(
         &self,
         page: FPDF_PAGE,
         subtype: FPDF_ANNOTATION_SUBTYPE,
@@ -3490,7 +3688,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of annotations in `page`.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetAnnotCount(&self, page: FPDF_PAGE) -> c_int;
+    unsafe fn FPDFPage_GetAnnotCount(&self, page: FPDF_PAGE) -> c_int;
 
     /// Gets annotation in `page` at `index`. Must call [PdfiumLibraryBindings::FPDFPage_CloseAnnot] when the
     /// annotation returned by this function is no longer needed.
@@ -3501,7 +3699,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the annotation object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetAnnot(&self, page: FPDF_PAGE, index: c_int) -> FPDF_ANNOTATION;
+    unsafe fn FPDFPage_GetAnnot(&self, page: FPDF_PAGE, index: c_int) -> FPDF_ANNOTATION;
 
     /// Gets the index of `annot` in `page`. This is the opposite of
     /// [PdfiumLibraryBindings::FPDFPage_GetAnnot].
@@ -3512,7 +3710,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the index of `annot`, or -1 on failure.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetAnnotIndex(&self, page: FPDF_PAGE, annot: FPDF_ANNOTATION) -> c_int;
+    unsafe fn FPDFPage_GetAnnotIndex(&self, page: FPDF_PAGE, annot: FPDF_ANNOTATION) -> c_int;
 
     /// Closes an annotation. Must be called when the annotation returned by
     /// [PdfiumLibraryBindings::FPDFPage_CreateAnnot] or [PdfiumLibraryBindings::FPDFPage_GetAnnot]
@@ -3520,7 +3718,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `annot`  - handle to an annotation.
     #[allow(non_snake_case)]
-    fn FPDFPage_CloseAnnot(&self, annot: FPDF_ANNOTATION);
+    unsafe fn FPDFPage_CloseAnnot(&self, annot: FPDF_ANNOTATION);
 
     /// Removes the annotation in `page` at `index`.
     ///
@@ -3528,9 +3726,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `index` - the index of the annotation.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFPage_RemoveAnnot(&self, page: FPDF_PAGE, index: c_int) -> FPDF_BOOL;
+    unsafe fn FPDFPage_RemoveAnnot(&self, page: FPDF_PAGE, index: c_int) -> FPDF_BOOL;
 
     /// Gets the subtype of an annotation.
     ///
@@ -3538,7 +3736,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the annotation subtype.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetSubtype(&self, annot: FPDF_ANNOTATION) -> FPDF_ANNOTATION_SUBTYPE;
+    unsafe fn FPDFAnnot_GetSubtype(&self, annot: FPDF_ANNOTATION) -> FPDF_ANNOTATION_SUBTYPE;
 
     /// Checks if an annotation subtype is currently supported for object extraction,
     /// update, and removal.
@@ -3547,9 +3745,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `subtype`   - the subtype to be checked.
     ///
-    /// Returns `true` if this subtype supported.
+    /// Returns `TRUE` if this subtype supported.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_IsObjectSupportedSubtype(&self, subtype: FPDF_ANNOTATION_SUBTYPE) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_IsObjectSupportedSubtype(
+        &self,
+        subtype: FPDF_ANNOTATION_SUBTYPE,
+    ) -> FPDF_BOOL;
 
     /// Updates `obj` in `annot`. `obj` must be in `annot` already and must have
     /// been retrieved by [PdfiumLibraryBindings::FPDFAnnot_GetObject]. Currently, only ink and stamp
@@ -3561,9 +3762,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `obj`    - handle to the object that `annot` needs to update.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_UpdateObject(&self, annot: FPDF_ANNOTATION, obj: FPDF_PAGEOBJECT) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_UpdateObject(
+        &self,
+        annot: FPDF_ANNOTATION,
+        obj: FPDF_PAGEOBJECT,
+    ) -> FPDF_BOOL;
 
     /// Adds a new InkStroke, represented by an array of points, to the InkList of
     /// `annot`. The API creates an InkList if one doesn't already exist in `annot`.
@@ -3580,7 +3785,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the 0-based index at which the new InkStroke is added in the InkList
     /// of the `annot`. Returns -1 on failure.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_AddInkStroke(
+    unsafe fn FPDFAnnot_AddInkStroke(
         &self,
         annot: FPDF_ANNOTATION,
         points: *const FS_POINTF,
@@ -3594,9 +3799,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `annot`  - handle to an annotation.
     ///
     /// Return true on successful removal of `/InkList` entry from context of the
-    /// non-null ink `annot`. Returns `false` on failure.
+    /// non-null ink `annot`. Returns `FALSE` on failure.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_RemoveInkList(&self, annot: FPDF_ANNOTATION) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_RemoveInkList(&self, annot: FPDF_ANNOTATION) -> FPDF_BOOL;
 
     /// Adds `obj` to `annot`. `obj` must have been created by
     /// [PdfiumLibraryBindings::FPDFPageObj_CreateNewPath], [PdfiumLibraryBindings::FPDFPageObj_CreateNewRect],
@@ -3609,9 +3814,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `obj`    - handle to the object that is to be added to `annot`.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_AppendObject(&self, annot: FPDF_ANNOTATION, obj: FPDF_PAGEOBJECT) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_AppendObject(
+        &self,
+        annot: FPDF_ANNOTATION,
+        obj: FPDF_PAGEOBJECT,
+    ) -> FPDF_BOOL;
 
     /// Gets the total number of objects in `annot`, including path objects, text
     /// objects, external objects, image objects, and shading objects.
@@ -3620,7 +3829,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of objects in `annot`.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetObjectCount(&self, annot: FPDF_ANNOTATION) -> c_int;
+    unsafe fn FPDFAnnot_GetObjectCount(&self, annot: FPDF_ANNOTATION) -> c_int;
 
     /// Gets the object in `annot` at `index`.
     ///
@@ -3630,7 +3839,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetObject(&self, annot: FPDF_ANNOTATION, index: c_int) -> FPDF_PAGEOBJECT;
+    unsafe fn FPDFAnnot_GetObject(&self, annot: FPDF_ANNOTATION, index: c_int) -> FPDF_PAGEOBJECT;
 
     /// Removes the object in `annot` at `index`.
     ///
@@ -3638,9 +3847,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `index`  - the index of the object to be removed.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_RemoveObject(&self, annot: FPDF_ANNOTATION, index: c_int) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_RemoveObject(&self, annot: FPDF_ANNOTATION, index: c_int) -> FPDF_BOOL;
 
     /// Sets the color of an annotation. Fails when called on annotations with
     /// appearance streams already defined; instead use
@@ -3654,9 +3863,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `A`            - buffers to hold the opacity. Ranges from 0 to 255.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetColor(
+    unsafe fn FPDFAnnot_SetColor(
         &self,
         annot: FPDF_ANNOTATION,
         color_type: FPDFANNOT_COLORTYPE,
@@ -3679,9 +3888,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `A`            - buffer to hold the opacity. Ranges from 0 to 255.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetColor(
+    unsafe fn FPDFAnnot_GetColor(
         &self,
         annot: FPDF_ANNOTATION,
         color_type: FPDFANNOT_COLORTYPE,
@@ -3700,9 +3909,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `annot`  - handle to an annotation.
     ///
-    /// Returns `true` if the annotation is of a type that has quadpoints.
+    /// Returns `TRUE` if the annotation is of a type that has quadpoints.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_HasAttachmentPoints(&self, annot: FPDF_ANNOTATION) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_HasAttachmentPoints(&self, annot: FPDF_ANNOTATION) -> FPDF_BOOL;
 
     /// Replaces the attachment points (i.e. quadpoints) set of an annotation at
     /// `quad_index`. This index needs to be within the result of
@@ -3718,9 +3927,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `quad_points` - the quadpoints to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetAttachmentPoints(
+    unsafe fn FPDFAnnot_SetAttachmentPoints(
         &self,
         annot: FPDF_ANNOTATION,
         quad_index: size_t,
@@ -3736,9 +3945,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `quad_points` - the quadpoints to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_AppendAttachmentPoints(
+    unsafe fn FPDFAnnot_AppendAttachmentPoints(
         &self,
         annot: FPDF_ANNOTATION,
         quad_points: *const FS_QUADPOINTSF,
@@ -3750,7 +3959,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of sets of quadpoints, or 0 on failure.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_CountAttachmentPoints(&self, annot: FPDF_ANNOTATION) -> size_t;
+    unsafe fn FPDFAnnot_CountAttachmentPoints(&self, annot: FPDF_ANNOTATION) -> size_t;
 
     /// Gets the attachment points (i.e. quadpoints) of an annotation.
     ///
@@ -3760,9 +3969,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `quad_points` - receives the quadpoints; must not be `NULL`.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetAttachmentPoints(
+    unsafe fn FPDFAnnot_GetAttachmentPoints(
         &self,
         annot: FPDF_ANNOTATION,
         quad_index: size_t,
@@ -3778,9 +3987,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `rect`   - the annotation rectangle to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetRect(&self, annot: FPDF_ANNOTATION, rect: *const FS_RECTF) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_SetRect(&self, annot: FPDF_ANNOTATION, rect: *const FS_RECTF) -> FPDF_BOOL;
 
     /// Gets the annotation rectangle defining the location of the annotation.
     ///
@@ -3788,9 +3997,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `rect`   - receives the rectangle; must not be `NULL`.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetRect(&self, annot: FPDF_ANNOTATION, rect: *mut FS_RECTF) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_GetRect(&self, annot: FPDF_ANNOTATION, rect: *mut FS_RECTF) -> FPDF_BOOL;
 
     /// Gets the vertices of a polygon or polyline annotation. `buffer` is an array of
     /// points of the annotation. If `length` is less than the returned length, or
@@ -3805,7 +4014,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the number of points if the annotation is of type polygon or
     /// polyline, 0 otherwise.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetVertices(
+    unsafe fn FPDFAnnot_GetVertices(
         &self,
         annot: FPDF_ANNOTATION,
         buffer: *mut FS_POINTF,
@@ -3819,7 +4028,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the number of paths in the ink list if the annotation is of type ink,
     /// 0 otherwise.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetInkListCount(&self, annot: FPDF_ANNOTATION) -> c_ulong;
+    unsafe fn FPDFAnnot_GetInkListCount(&self, annot: FPDF_ANNOTATION) -> c_ulong;
 
     /// Gets a path in the ink list of an ink annotation. `buffer` is an array of
     /// points of the path. If `length` is less than the returned length, or `annot`
@@ -3836,7 +4045,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the number of points of the path if the annotation is of type ink, 0
     /// otherwise.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetInkListPath(
+    unsafe fn FPDFAnnot_GetInkListPath(
         &self,
         annot: FPDF_ANNOTATION,
         path_index: c_ulong,
@@ -3852,9 +4061,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `end` - ending point
     ///
-    /// Returns `true` if the annotation is of type line and `start` and `end` are not `NULL`.
+    /// Returns `TRUE` if the annotation is of type line and `start` and `end` are not `NULL`.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetLine(
+    unsafe fn FPDFAnnot_GetLine(
         &self,
         annot: FPDF_ANNOTATION,
         start: *mut FS_POINTF,
@@ -3871,12 +4080,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `border_width`       - border width, in default user space units.
     ///
-    /// Returns `true` if setting the border for `annot` succeeds.
+    /// Returns `TRUE` if setting the border for `annot` succeeds.
     ///
     /// If `annot` contains an appearance stream that overrides the border values,
     /// then the appearance stream will be removed on success.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetBorder(
+    unsafe fn FPDFAnnot_SetBorder(
         &self,
         annot: FPDF_ANNOTATION,
         horizontal_radius: c_float,
@@ -3894,9 +4103,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `border_width`       - border width, in default user space units.
     ///
-    /// Returns `true` if `horizontal_radius`, `vertical_radius` and `border_width` are not `NULL`.
+    /// Returns `TRUE` if `horizontal_radius`, `vertical_radius` and `border_width` are not `NULL`.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetBorder(
+    unsafe fn FPDFAnnot_GetBorder(
         &self,
         annot: FPDF_ANNOTATION,
         horizontal_radius: *mut c_float,
@@ -3926,7 +4135,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes, including the 2-byte null terminator.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormAdditionalActionJavaScript(
+    unsafe fn FPDFAnnot_GetFormAdditionalActionJavaScript(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -3953,7 +4162,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldAlternateName(
+    unsafe fn FPDFAnnot_GetFormFieldAlternateName(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -3967,9 +4176,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `key`    - the key to look for, encoded in UTF-8.
     ///
-    /// Returns `true` if `key` exists.
+    /// Returns `TRUE` if `key` exists.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_HasKey(&self, annot: FPDF_ANNOTATION, key: &str) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_HasKey(&self, annot: FPDF_ANNOTATION, key: &str) -> FPDF_BOOL;
 
     /// Gets the type of the value corresponding to `key` in `annot`'s dictionary.
     ///
@@ -3979,7 +4188,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the type of the dictionary value.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetValueType(&self, annot: FPDF_ANNOTATION, key: &str) -> FPDF_OBJECT_TYPE;
+    unsafe fn FPDFAnnot_GetValueType(&self, annot: FPDF_ANNOTATION, key: &str) -> FPDF_OBJECT_TYPE;
 
     /// Sets the string value corresponding to `key` in `annot`'s dictionary,
     /// overwriting the existing value if any. The value type would be
@@ -3991,12 +4200,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `value`  - the string value to be set, encoded in UTF-16LE.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     ///
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFAnnot_SetStringValue_str].
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetStringValue(
+    unsafe fn FPDFAnnot_SetStringValue(
         &self,
         annot: FPDF_ANNOTATION,
         key: &str,
@@ -4015,10 +4224,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `value`  - the string value to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetStringValue_str(
+    unsafe fn FPDFAnnot_SetStringValue_str(
         &self,
         annot: FPDF_ANNOTATION,
         key: &str,
@@ -4049,7 +4258,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetStringValue(
+    unsafe fn FPDFAnnot_GetStringValue(
         &self,
         annot: FPDF_ANNOTATION,
         key: &str,
@@ -4068,9 +4277,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `value`  - receives the value, must not be `NULL`.
     ///
-    /// Returns `true` if value found.
+    /// Returns `TRUE` if value found.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetNumberValue(
+    unsafe fn FPDFAnnot_GetNumberValue(
         &self,
         annot: FPDF_ANNOTATION,
         key: &str,
@@ -4089,12 +4298,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                      `nullptr` is passed, the AP is cleared for that mode. If the
     ///                      mode is Normal, APs for all modes are cleared.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     ///
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFAnnot_SetAP_str].
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetAP(
+    unsafe fn FPDFAnnot_SetAP(
         &self,
         annot: FPDF_ANNOTATION,
         appearanceMode: FPDF_ANNOT_APPEARANCEMODE,
@@ -4113,13 +4322,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `value`          - the string value to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     ///
     /// Note that this helper function cannot clear appearance strings, since it cannot pass
     /// a null pointer for `value`. To clear an appearance string, use [PdfiumLibraryBindings::FPDFAnnot_SetAP].
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetAP_str(
+    unsafe fn FPDFAnnot_SetAP_str(
         &self,
         annot: FPDF_ANNOTATION,
         appearanceMode: FPDF_ANNOT_APPEARANCEMODE,
@@ -4155,7 +4364,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetAP(
+    unsafe fn FPDFAnnot_GetAP(
         &self,
         annot: FPDF_ANNOTATION,
         appearanceMode: FPDF_ANNOT_APPEARANCEMODE,
@@ -4164,7 +4373,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ) -> c_ulong;
 
     /// Gets the annotation corresponding to `key` in `annot`'s dictionary. Common
-    /// keys for linking annotations include "IRT" and "Popup". Must call
+    /// keys for linking annotations include `IRT` and `Popup`. Must call
     /// [PdfiumLibraryBindings::FPDFPage_CloseAnnot] when the annotation returned by this function
     /// is no longer needed.
     ///
@@ -4174,7 +4383,8 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the linked annotation object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetLinkedAnnot(&self, annot: FPDF_ANNOTATION, key: &str) -> FPDF_ANNOTATION;
+    unsafe fn FPDFAnnot_GetLinkedAnnot(&self, annot: FPDF_ANNOTATION, key: &str)
+        -> FPDF_ANNOTATION;
 
     /// Gets the annotation flags of `annot`.
     ///
@@ -4182,7 +4392,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the annotation flags.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFlags(&self, annot: FPDF_ANNOTATION) -> c_int;
+    unsafe fn FPDFAnnot_GetFlags(&self, annot: FPDF_ANNOTATION) -> c_int;
 
     /// Sets the `annot`'s flags to be of the value `flags`.
     ///
@@ -4190,9 +4400,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `flags`      - the flag values to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetFlags(&self, annot: FPDF_ANNOTATION, flags: c_int) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_SetFlags(&self, annot: FPDF_ANNOTATION, flags: c_int) -> FPDF_BOOL;
 
     /// Gets the annotation flags of `annot`.
     ///
@@ -4203,9 +4413,21 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the annotation flags specific to interactive forms.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldFlags(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION) -> c_int;
+    unsafe fn FPDFAnnot_GetFormFieldFlags(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> c_int;
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543",
+        feature = "pdfium_7350"
+    ))]
     /// Sets the form field flags for an interactive form annotation.
     ///
     ///   `form`         -   the handle to the form fill module, returned by
@@ -4215,9 +4437,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `flags`        -   the form field flags to be set.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetFormFieldFlags(
+    unsafe fn FPDFAnnot_SetFormFieldFlags(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4238,7 +4460,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the interactive form annotation whose rectangle contains the given
     /// coordinates on the page. If there is no such annotation, return `NULL`.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldAtPoint(
+    unsafe fn FPDFAnnot_GetFormFieldAtPoint(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4261,7 +4483,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldName(
+    unsafe fn FPDFAnnot_GetFormFieldName(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4279,7 +4501,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the type of the form field (one of the `FPDF_FORMFIELD_*` values) on
     /// success. Returns -1 on error.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldType(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION) -> c_int;
+    unsafe fn FPDFAnnot_GetFormFieldType(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> c_int;
 
     /// Gets the value of `annot`, which is an interactive form annotation.
     /// `buffer` is only modified if `buflen` is longer than the length of contents.
@@ -4297,7 +4523,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldValue(
+    unsafe fn FPDFAnnot_GetFormFieldValue(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4305,7 +4531,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         buflen: c_ulong,
     ) -> c_ulong;
 
-    /// Gets the number of options in the `annot`'s "Opt" dictionary. Intended for
+    /// Gets the number of options in the `annot`'s `Opt` dictionary. Intended for
     /// use with listbox and combobox widget annotations.
     ///
     ///   `form`    - handle to the form fill module, returned by
@@ -4313,13 +4539,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `annot`   - handle to an annotation.
     ///
-    /// Returns the number of options in "Opt" dictionary on success. Return value
-    /// will be -1 if annotation does not have an "Opt" dictionary or other error.
+    /// Returns the number of options in `Opt` dictionary on success. Return value
+    /// will be -1 if annotation does not have an `Opt` dictionary or other error.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetOptionCount(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION) -> c_int;
+    unsafe fn FPDFAnnot_GetOptionCount(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> c_int;
 
     /// Gets the string value for the label of the option at `index` in `annot`'s
-    /// "Opt" dictionary. Intended for use with listbox and combobox widget
+    /// `Opt` dictionary. Intended for use with listbox and combobox widget
     /// annotations. `buffer` is only modified if `buflen` is longer than the length
     /// of contents. If index is out of range or in case of other error, nothing
     /// will be added to `buffer` and the return value will be 0. Note that
@@ -4330,17 +4560,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `annot`   - handle to an annotation.
     ///
-    ///   `index`   - numeric index of the option in the "Opt" array.
+    ///   `index`   - numeric index of the option in the `Opt` array.
     ///
     ///   `buffer`  - buffer for holding the value string, encoded in UTF-16LE.
     ///
     ///   `buflen`  - length of the buffer in bytes.
     ///
     /// Returns the length of the string value in bytes.
-    /// If `annot` does not have an "Opt" array, `index` is out of range or if any
+    /// If `annot` does not have an `Opt` array, `index` is out of range or if any
     /// other error occurs, returns 0.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetOptionLabel(
+    unsafe fn FPDFAnnot_GetOptionLabel(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4349,7 +4579,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         buflen: c_ulong,
     ) -> c_ulong;
 
-    /// Determines whether or not the option at `index` in `annot`'s "Opt" dictionary
+    /// Determines whether or not the option at `index` in `annot`'s `Opt` dictionary
     /// is selected. Intended for use with listbox and combobox widget annotations.
     ///
     ///   `form`    - handle to the form fill module, returned by
@@ -4357,11 +4587,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `annot`   - handle to an annotation.
     ///
-    ///   `index`   - numeric index of the option in the "Opt" array.
+    ///   `index`   - numeric index of the option in the `Opt` array.
     ///
-    /// Returns `true` if the option at `index` in `annot`'s "Opt" dictionary is selected.
+    /// Returns `TRUE` if the option at `index` in `annot`'s `Opt` dictionary is selected.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_IsOptionSelected(
+    unsafe fn FPDFAnnot_IsOptionSelected(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4379,17 +4609,25 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `value`   - Required. Float which will be set to font size on success.
     ///
-    /// Returns `true` if the font size was set in `value`, `false` on error or if
+    /// Returns `TRUE` if the font size was set in `value`, `FALSE` on error or if
     /// `value` not provided.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFontSize(
+    unsafe fn FPDFAnnot_GetFontSize(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
         value: *mut c_float,
     ) -> FPDF_BOOL;
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543",
+        feature = "pdfium_7350"
+    ))]
     /// Experimental API.
     /// Set the text color of an annotation.
     ///
@@ -4409,7 +4647,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Currently supported subtypes: freetext.
     /// The range for the color components is 0 to 255.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetFontColor(
+    unsafe fn FPDFAnnot_SetFontColor(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4420,6 +4658,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -4440,10 +4682,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `R`, `G`, `B`  - buffer to hold the RGB value of the color. Ranges from 0 to 255.
     ///
-    /// Returns `true` if the font color was set, `false` on error or if the font color
+    /// Returns `TRUE` if the font color was set, `FALSE` on error or if the font color
     /// was not provided.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFontColor(
+    unsafe fn FPDFAnnot_GetFontColor(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4460,9 +4702,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `annot`   - handle to an annotation.
     ///
-    /// Returns `true` if `annot` is a form widget and is checked.
+    /// Returns `TRUE` if `annot` is a form widget and is checked.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_IsChecked(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_IsChecked(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> FPDF_BOOL;
 
     /// Sets the list of focusable annotation subtypes. Annotations of subtype
     /// `FPDF_ANNOT_WIDGET` are by default focusable. New subtypes set using this API
@@ -4475,9 +4721,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `count`    - total number of annotation subtype in list.
     ///
-    /// Returns `true` if list of annotation subtype is set successfully.
+    /// Returns `TRUE` if list of annotation subtype is set successfully.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetFocusableSubtypes(
+    unsafe fn FPDFAnnot_SetFocusableSubtypes(
         &self,
         form: FPDF_FORMHANDLE,
         subtypes: *const FPDF_ANNOTATION_SUBTYPE,
@@ -4494,7 +4740,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Note: Annotations of type `FPDF_ANNOT_WIDGET` are by default focusable.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFocusableSubtypesCount(&self, form: FPDF_FORMHANDLE) -> c_int;
+    unsafe fn FPDFAnnot_GetFocusableSubtypesCount(&self, form: FPDF_FORMHANDLE) -> c_int;
 
     /// Gets the list of focusable annotation subtype as set by host.
     ///
@@ -4512,7 +4758,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Note: Annotations of type `FPDF_ANNOT_WIDGET` are by default focusable.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFocusableSubtypes(
+    unsafe fn FPDFAnnot_GetFocusableSubtypes(
         &self,
         form: FPDF_FORMHANDLE,
         subtypes: *mut FPDF_ANNOTATION_SUBTYPE,
@@ -4526,7 +4772,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns `FPDF_LINK` from the `FPDF_ANNOTATION` and `NULL` on failure,
     /// if the input annot is `NULL`, or input annot's subtype is not link.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetLink(&self, annot: FPDF_ANNOTATION) -> FPDF_LINK;
+    unsafe fn FPDFAnnot_GetLink(&self, annot: FPDF_ANNOTATION) -> FPDF_LINK;
 
     /// Gets the count of annotations in the `annot`'s control group.
     ///
@@ -4541,8 +4787,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns number of controls in its control group or `-1` on error.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormControlCount(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION)
-        -> c_int;
+    unsafe fn FPDFAnnot_GetFormControlCount(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> c_int;
 
     /// Gets the index of `annot` in `annot`'s control group.
     ///
@@ -4557,8 +4806,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns index of a given `annot` in its control group or `-1` on error.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormControlIndex(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION)
-        -> c_int;
+    unsafe fn FPDFAnnot_GetFormControlIndex(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> c_int;
 
     /// Gets the export value of `annot` which is an interactive form annotation.
     ///
@@ -4579,7 +4831,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the string value in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFormFieldExportValue(
+    unsafe fn FPDFAnnot_GetFormFieldExportValue(
         &self,
         form: FPDF_FORMHANDLE,
         annot: FPDF_ANNOTATION,
@@ -4593,9 +4845,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `uri`    - the URI to be set, encoded in 7-bit ASCII.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFAnnot_SetURI(&self, annot: FPDF_ANNOTATION, uri: &str) -> FPDF_BOOL;
+    unsafe fn FPDFAnnot_SetURI(&self, annot: FPDF_ANNOTATION, uri: &str) -> FPDF_BOOL;
 
     /// Get the attachment from `annot`.
     ///
@@ -4604,6 +4856,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the handle to the attachment object, or `NULL` on failure.
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -4619,7 +4875,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         feature = "pdfium_6337",
     ))]
     #[allow(non_snake_case)]
-    fn FPDFAnnot_GetFileAttachment(&self, annot: FPDF_ANNOTATION) -> FPDF_ATTACHMENT;
+    unsafe fn FPDFAnnot_GetFileAttachment(&self, annot: FPDF_ANNOTATION) -> FPDF_ATTACHMENT;
 
     /// Add an embedded file with `name` to `annot`.
     ///
@@ -4633,6 +4889,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// See [PdfiumLibraryBindings::FPDFAnnot_AddFileAttachment_str].
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -4648,7 +4908,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         feature = "pdfium_6337",
     ))]
     #[allow(non_snake_case)]
-    fn FPDFAnnot_AddFileAttachment(
+    unsafe fn FPDFAnnot_AddFileAttachment(
         &self,
         annot: FPDF_ANNOTATION,
         name: FPDF_WIDESTRING,
@@ -4665,6 +4925,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns a handle to the new attachment object, or `NULL` on failure.
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -4681,7 +4945,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ))]
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFAnnot_AddFileAttachment_str(
+    unsafe fn FPDFAnnot_AddFileAttachment_str(
         &self,
         annot: FPDF_ANNOTATION,
         name: &str,
@@ -4706,7 +4970,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///        The `FPDF_FORMFILLINFO` passed in via `form_info` must remain valid until
     ///        the returned `FPDF_FORMHANDLE` is closed.
     #[allow(non_snake_case)]
-    fn FPDFDOC_InitFormFillEnvironment(
+    unsafe fn FPDFDOC_InitFormFillEnvironment(
         &self,
         document: FPDF_DOCUMENT,
         form_info: *mut FPDF_FORMFILLINFO,
@@ -4719,7 +4983,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// This function is a no-op when `form` is null.
     #[allow(non_snake_case)]
-    fn FPDFDOC_ExitFormFillEnvironment(&self, form: FPDF_FORMHANDLE);
+    unsafe fn FPDFDOC_ExitFormFillEnvironment(&self, form: FPDF_FORMHANDLE);
 
     /// This method is required for implementing all the form related
     /// functions. Should be invoked after user successfully loaded a
@@ -4728,7 +4992,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `form`      -   Handle to the form fill module, as returned by
     ///                    [PdfiumLibraryBindings::FPDFDOC_InitFormFillEnvironment].
     #[allow(non_snake_case)]
-    fn FORM_OnAfterLoadPage(&self, page: FPDF_PAGE, form: FPDF_FORMHANDLE);
+    unsafe fn FORM_OnAfterLoadPage(&self, page: FPDF_PAGE, form: FPDF_FORMHANDLE);
 
     /// This method is required for implementing all the form related
     /// functions. Should be invoked before user closes the PDF page.
@@ -4738,7 +5002,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `form`      -   Handle to the form fill module, as returned by
     ///                    [PdfiumLibraryBindings::FPDFDOC_InitFormFillEnvironment].
     #[allow(non_snake_case)]
-    fn FORM_OnBeforeClosePage(&self, page: FPDF_PAGE, form: FPDF_FORMHANDLE);
+    unsafe fn FORM_OnBeforeClosePage(&self, page: FPDF_PAGE, form: FPDF_FORMHANDLE);
 
     /// Gets the document's page mode.
     ///
@@ -4747,7 +5011,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns one of the `PAGEMODE_*` flags defined above.
     /// The page mode defines how the document should be initially displayed.
     #[allow(non_snake_case)]
-    fn FPDFDoc_GetPageMode(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDFDoc_GetPageMode(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Flattens annotations and form fields into the page contents.
     ///
@@ -4758,7 +5022,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns one of the `FLATTEN_*` values. Currently, all failures return `FLATTEN_FAIL`
     /// with no indication of the cause.
     #[allow(non_snake_case)]
-    fn FPDFPage_Flatten(&self, page: FPDF_PAGE, nFlag: c_int) -> c_int;
+    unsafe fn FPDFPage_Flatten(&self, page: FPDF_PAGE, nFlag: c_int) -> c_int;
 
     /// This method is required for performing document-level JavaScript actions.
     /// It should be invoked after the PDF document has been loaded.
@@ -4769,7 +5033,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If there is document-level JavaScript action embedded in the document, this method
     /// will execute the JavaScript action. Otherwise, the method will do nothing.
     #[allow(non_snake_case)]
-    fn FORM_DoDocumentJSAction(&self, form: FPDF_FORMHANDLE);
+    unsafe fn FORM_DoDocumentJSAction(&self, form: FPDF_FORMHANDLE);
 
     /// This method is required for performing open-action when the document is opened.
     ///
@@ -4778,7 +5042,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// This method will do nothing if there are no open-actions embedded in the document.
     #[allow(non_snake_case)]
-    fn FORM_DoDocumentOpenAction(&self, form: FPDF_FORMHANDLE);
+    unsafe fn FORM_DoDocumentOpenAction(&self, form: FPDF_FORMHANDLE);
 
     /// This method is required for performing the document's additional-action.
     ///
@@ -4790,7 +5054,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// This method will do nothing if there is no document additional-action corresponding
     /// to the specified `aaType`.
     #[allow(non_snake_case)]
-    fn FORM_DoDocumentAAction(&self, form: FPDF_FORMHANDLE, aaType: c_int);
+    unsafe fn FORM_DoDocumentAAction(&self, form: FPDF_FORMHANDLE, aaType: c_int);
 
     /// This method is required for performing the page object's additional-action when
     /// opened or closed.
@@ -4806,7 +5070,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// This method will do nothing if no additional-action corresponding to the specified
     /// `aaType` exists.
     #[allow(non_snake_case)]
-    fn FORM_DoPageAAction(&self, page: FPDF_PAGE, form: FPDF_FORMHANDLE, aaType: c_int);
+    unsafe fn FORM_DoPageAAction(&self, page: FPDF_PAGE, form: FPDF_FORMHANDLE, aaType: c_int);
 
     /// Call this member function when the mouse cursor moves.
     ///
@@ -4821,9 +5085,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_y`      -   Specifies the y-coordinate of the cursor in PDF user space.
     ///
-    /// Returns `true` on  success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_OnMouseMove(
+    unsafe fn FORM_OnMouseMove(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4857,7 +5121,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// e.g. on Windows, a delta value of `240` for a `WM_MOUSEWHEEL` event normalizes to `2`,
     /// since Windows defines `WHEEL_DELTA` as 120.
     #[allow(non_snake_case)]
-    fn FORM_OnMouseWheel(
+    unsafe fn FORM_OnMouseWheel(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4882,9 +5146,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_y`      -   Specifies the y-coordinate of the cursor in PDF user space.
     ///
-    /// Returns `true` if there is an annotation at the given point and it has focus.
+    /// Returns `TRUE` if there is an annotation at the given point and it has focus.
     #[allow(non_snake_case)]
-    fn FORM_OnFocus(
+    unsafe fn FORM_OnFocus(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4906,9 +5170,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_y`     -   Specifies the y-coordinate of the cursor in PDF user space.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_OnLButtonDown(
+    unsafe fn FORM_OnLButtonDown(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4922,7 +5186,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// At the present time, has no effect except in XFA builds, but is included for the sake
     /// of symmetry.
     #[allow(non_snake_case)]
-    fn FORM_OnRButtonDown(
+    unsafe fn FORM_OnRButtonDown(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4944,9 +5208,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_y`      -   Specifies the y-coordinate of the cursor in device coordinates.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_OnLButtonUp(
+    unsafe fn FORM_OnLButtonUp(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4960,7 +5224,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// At the present time, has no effect except in XFA builds, but is included for the sake
     /// of symmetry.
     #[allow(non_snake_case)]
-    fn FORM_OnRButtonUp(
+    unsafe fn FORM_OnRButtonUp(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -4982,9 +5246,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_y`      -   Specifies the y-coordinate of the cursor in PDF user space.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_OnLButtonDoubleClick(
+    unsafe fn FORM_OnLButtonDoubleClick(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5005,9 +5269,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `modifier`    -   Mask of key flags (see `fpdf_fwlevent.h` for key flag values).
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_OnKeyDown(
+    unsafe fn FORM_OnKeyDown(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5027,12 +5291,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `modifier`    -   Mask of key flags (see `fpdf_fwlevent.h` for key flag values).
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
-    /// Note: currently unimplemented, always returns `false`. PDFium reserves this API
+    /// Note: currently unimplemented, always returns `FALSE`. PDFium reserves this API
     /// and may implement it in the future on an as-needed basis.
     #[allow(non_snake_case)]
-    fn FORM_OnKeyUp(
+    unsafe fn FORM_OnKeyUp(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5051,9 +5315,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `modifier`    -   Mask of key flags (see `fpdf_fwlevent.h` for key flag values).
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_OnChar(
+    unsafe fn FORM_OnChar(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5076,7 +5340,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length in bytes of the text in the focused field.
     #[allow(non_snake_case)]
-    fn FORM_GetFocusedText(
+    unsafe fn FORM_GetFocusedText(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5100,7 +5364,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length in bytes of selected text in form text field or form combo-box text field.
     #[allow(non_snake_case)]
-    fn FORM_GetSelectedText(
+    unsafe fn FORM_GetSelectedText(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5121,7 +5385,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `wsText`      -   The text to be inserted, in UTF-16LE format.
     #[allow(non_snake_case)]
-    fn FORM_ReplaceAndKeepSelection(
+    unsafe fn FORM_ReplaceAndKeepSelection(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5141,7 +5405,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `wsText`      -   The text to be inserted, in UTF-16LE format.
     #[allow(non_snake_case)]
-    fn FORM_ReplaceSelection(
+    unsafe fn FORM_ReplaceSelection(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5156,9 +5420,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page`        -   Handle to the page, as returned by [PdfiumLibraryBindings::FPDF_LoadPage].
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FORM_SelectAllText(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FORM_SelectAllText(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Finds out if it is possible for the current focused widget in a given form to perform
     /// an undo operation.
@@ -5168,9 +5432,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page`        -   Handle to the page, as returned by [PdfiumLibraryBindings::FPDF_LoadPage].
     ///
-    /// Returns `true` if it is possible to undo.
+    /// Returns `TRUE` if it is possible to undo.
     #[allow(non_snake_case)]
-    fn FORM_CanUndo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FORM_CanUndo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Finds out if it is possible for the current focused widget in a given form to perform
     /// a redo operation.
@@ -5180,9 +5444,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page`        -   Handle to the page, as returned by [PdfiumLibraryBindings::FPDF_LoadPage].
     ///
-    /// Returns `true` if it is possible to redo.
+    /// Returns `TRUE` if it is possible to redo.
     #[allow(non_snake_case)]
-    fn FORM_CanRedo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FORM_CanRedo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Makes the current focused widget perform an undo operation.
     ///
@@ -5191,9 +5455,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page`        -   Handle to the page, as returned by [PdfiumLibraryBindings::FPDF_LoadPage].
     ///
-    /// Returns `true` if the undo operation succeeded.
+    /// Returns `TRUE` if the undo operation succeeded.
     #[allow(non_snake_case)]
-    fn FORM_Undo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FORM_Undo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Makes the current focused widget perform a redo operation.
     ///
@@ -5202,9 +5466,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page`        -   Handle to the page, as returned by [PdfiumLibraryBindings::FPDF_LoadPage].
     ///
-    /// Returns `true` if the redo operation succeeded.
+    /// Returns `TRUE` if the redo operation succeeded.
     #[allow(non_snake_case)]
-    fn FORM_Redo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
+    unsafe fn FORM_Redo(&self, form: FPDF_FORMHANDLE, page: FPDF_PAGE) -> FPDF_BOOL;
 
     /// Calls this member function to force to kill the focus of the form field which has focus.
     /// If it would kill the focus of a form field, saves the value of form field if was
@@ -5213,9 +5477,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `form`        -   Handle to the form fill module, as returned by
     ///                      [PdfiumLibraryBindings::FPDFDOC_InitFormFillEnvironment].
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FORM_ForceToKillFocus(&self, form: FPDF_FORMHANDLE) -> FPDF_BOOL;
+    unsafe fn FORM_ForceToKillFocus(&self, form: FPDF_FORMHANDLE) -> FPDF_BOOL;
 
     /// Calls this member function to get the currently focused annotation.
     ///
@@ -5236,7 +5500,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Must call [PdfiumLibraryBindings::FPDFPage_CloseAnnot] when the annotation returned
     /// in `annot` by this function is no longer needed.
     #[allow(non_snake_case)]
-    fn FORM_GetFocusedAnnot(
+    unsafe fn FORM_GetFocusedAnnot(
         &self,
         form: FPDF_FORMHANDLE,
         page_index: *mut c_int,
@@ -5250,12 +5514,16 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `annot`       -   Handle to an annotation.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// Note: `annot` must not be `NULL`. To kill focus, use
     /// [PdfiumLibraryBindings::FORM_ForceToKillFocus] instead.
     #[allow(non_snake_case)]
-    fn FORM_SetFocusedAnnot(&self, form: FPDF_FORMHANDLE, annot: FPDF_ANNOTATION) -> FPDF_BOOL;
+    unsafe fn FORM_SetFocusedAnnot(
+        &self,
+        form: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> FPDF_BOOL;
 
     /// Gets the form field type by point.
     ///
@@ -5271,7 +5539,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the type of the form field. `-1` indicates no field at the given point.
     /// See field types above.
     #[allow(non_snake_case)]
-    fn FPDFPage_HasFormFieldAtPoint(
+    unsafe fn FPDFPage_HasFormFieldAtPoint(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5293,7 +5561,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the z-order of the form field. `-1` indicates no field.
     /// Higher numbers are closer to the front.
     #[allow(non_snake_case)]
-    fn FPDFPage_FormFieldZOrderAtPoint(
+    unsafe fn FPDFPage_FormFieldZOrderAtPoint(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5317,7 +5585,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// the highlight color will be applied to all the form fields in the document.
     /// Please refresh the client window to show the highlight immediately if necessary.
     #[allow(non_snake_case)]
-    fn FPDF_SetFormFieldHighlightColor(
+    unsafe fn FPDF_SetFormFieldHighlightColor(
         &self,
         form: FPDF_FORMHANDLE,
         field_type: c_int,
@@ -5334,7 +5602,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `alpha`       -   The transparency of the form field highlight color, between `0` - `255`.
     #[allow(non_snake_case)]
-    fn FPDF_SetFormFieldHighlightAlpha(&self, form: FPDF_FORMHANDLE, alpha: c_uchar);
+    unsafe fn FPDF_SetFormFieldHighlightAlpha(&self, form: FPDF_FORMHANDLE, alpha: c_uchar);
 
     /// Removes the form field highlight color in the document.
     ///
@@ -5343,7 +5611,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Please refresh the client window to remove the highlight immediately if necessary.
     #[allow(non_snake_case)]
-    fn FPDF_RemoveFormFieldHighlight(&self, form: FPDF_FORMHANDLE);
+    unsafe fn FPDF_RemoveFormFieldHighlight(&self, form: FPDF_FORMHANDLE);
 
     /// Renders form fields and pop-up windows on a page to a device independent bitmap.
     ///
@@ -5380,7 +5648,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// the page contents.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDF_FFLDraw(
+    unsafe fn FPDF_FFLDraw(
         &self,
         form: FPDF_FORMHANDLE,
         bitmap: FPDF_BITMAP,
@@ -5429,7 +5697,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// after rendering functions, such as [PdfiumLibraryBindings::FPDF_RenderPageBitmap]
     /// or [PdfiumLibraryBindings::FPDF_RenderPageBitmap_Start], have finished rendering
     /// the page contents.
-    fn FPDF_FFLDrawSkia(
+    unsafe fn FPDF_FFLDrawSkia(
         &self,
         form: FPDF_FORMHANDLE,
         canvas: FPDF_SKIA_CANVAS,
@@ -5449,7 +5717,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns an integer value representing one of the `FORMTYPE_*` values.
     /// If `document` is `NULL`, then the return value is `FORMTYPE_NONE`.
     #[allow(non_snake_case)]
-    fn FPDF_GetFormType(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDF_GetFormType(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Selects or deselects the value at the given `index` of the focused annotation.
     ///
@@ -5460,17 +5728,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `index`       -   `0`-based index of value to be set as selected or unselected.
     ///
-    ///    `selected`    -   `true` to select, `false` to deselect.
+    ///    `selected`    -   `TRUE` to select, `FALSE` to deselect.
     ///
-    /// Returns `true` if the operation succeeded, `false` if the operation failed or
+    /// Returns `TRUE` if the operation succeeded, `FALSE` if the operation failed or
     /// the widget is not a supported type.
     ///
     /// Intended for use with listbox or combo-box widget types. Default implementation is
-    /// a no-op that will return `false` for widget other types. Not currently supported for
-    /// XFA forms - will return `false`. Combo-boxes have at most a single value selected at
+    /// a no-op that will return `FALSE` for widget other types. Not currently supported for
+    /// XFA forms - will return `FALSE`. Combo-boxes have at most a single value selected at
     /// a time which cannot be deselected. Deselect on a combo-box is a no-op that returns `false`.
     #[allow(non_snake_case)]
-    fn FORM_SetIndexSelected(
+    unsafe fn FORM_SetIndexSelected(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
@@ -5487,28 +5755,75 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `index`       -   `0`-based index of value to check.
     ///
-    /// Returns `true`if value at `index` is currently selected, `false` if value at `index`
+    /// Returns `TRUE` if value at `index` is currently selected, `FALSE` if value at `index`
     /// is not selected or widget is not a supported type.
     ///
     /// Intended for use with listbox or combo-box widget types. Default implementation is
-    /// a no-op that will return `false` for other types. Not currently supported for
-    /// XFA forms - will return `false`.
+    /// a no-op that will return `FALSE` for other types. Not currently supported for
+    /// XFA forms - will return `FALSE`.
     #[allow(non_snake_case)]
-    fn FORM_IsIndexSelected(
+    unsafe fn FORM_IsIndexSelected(
         &self,
         form: FPDF_FORMHANDLE,
         page: FPDF_PAGE,
         index: c_int,
     ) -> FPDF_BOOL;
 
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Returns the text direction of the given form field annotation.
+    ///
+    ///    `handle`      -   Handle to the form fill module. Returned by
+    ///                      [PdfiumLibraryBindings::FPDFDOC_InitFormFillEnvironment].
+    ///
+    ///    `annot`       -   Handle to the form field annotation.
+    ///
+    /// Returns the in-memory text direction of the given form field annotation. If the operation
+    /// fails (e.g., invalid handle), returns `FPDF_TEXTDIR_UNKNOWN`.
+    #[allow(non_snake_case)]
+    unsafe fn FORM_GetTextDirection(
+        &self,
+        handle: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+    ) -> FPDF_TEXT_DIRECTION;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Sets the text direction of the given form field annotation.
+    ///
+    ///    `handle`      -   Handle to the form fill module. Returned by
+    ///                      [PdfiumLibraryBindings::FPDFDOC_InitFormFillEnvironment].
+    ///
+    ///    `annot`       -   Handle to the form field annotation.
+    ///
+    ///    `direction`   -   The new text direction. Passing `FPDF_TEXTDIR_UNKNOWN` will fail
+    ///                      and return `FALSE`.
+    ///
+    /// This only alters the in-memory state of the form field and does not modify the PDF document.
+    ///
+    /// Returns `TRUE` on success, `FALSE` otherwise.
+    #[allow(non_snake_case)]
+    unsafe fn FORM_SetTextDirection(
+        &self,
+        handle: FPDF_FORMHANDLE,
+        annot: FPDF_ANNOTATION,
+        direction: FPDF_TEXT_DIRECTION,
+    ) -> FPDF_BOOL;
+
     /// If the document consists of XFA fields, call this method to attempt to load XFA fields.
     ///
     ///    `document`     -   Handle to document from [PdfiumLibraryBindings::FPDF_LoadDocument].
     ///
-    /// Returns `true` upon success. If XFA support is not built into
-    /// PDFium, performs no action and always returns `false`.
+    /// Returns `TRUE` upon success. If XFA support is not built into
+    /// PDFium, performs no action and always returns `FALSE`.
     #[allow(non_snake_case)]
-    fn FPDF_LoadXFA(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
+    unsafe fn FPDF_LoadXFA(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
 
     /// Gets the number of JavaScript actions in `document`.
     ///
@@ -5516,7 +5831,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of JavaScript actions in `document` or `-1` on error.
     #[allow(non_snake_case)]
-    fn FPDFDoc_GetJavaScriptActionCount(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDFDoc_GetJavaScriptActionCount(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Gets the JavaScript action at `index` in `document`.
     ///
@@ -5529,7 +5844,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Caller owns the returned handle and must close it with
     /// [PdfiumLibraryBindings::FPDFDoc_CloseJavaScriptAction].
     #[allow(non_snake_case)]
-    fn FPDFDoc_GetJavaScriptAction(
+    unsafe fn FPDFDoc_GetJavaScriptAction(
         &self,
         document: FPDF_DOCUMENT,
         index: c_int,
@@ -5539,7 +5854,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `javascript` - Handle to a JavaScript action.
     #[allow(non_snake_case)]
-    fn FPDFDoc_CloseJavaScriptAction(&self, javascript: FPDF_JAVASCRIPT_ACTION);
+    unsafe fn FPDFDoc_CloseJavaScriptAction(&self, javascript: FPDF_JAVASCRIPT_ACTION);
 
     /// Gets the name from the `javascript` handle. `buffer` is only modified if
     /// `buflen` is longer than the length of the name. On errors, `buffer` is
@@ -5553,7 +5868,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the JavaScript action name in bytes.
     #[allow(non_snake_case)]
-    fn FPDFJavaScriptAction_GetName(
+    unsafe fn FPDFJavaScriptAction_GetName(
         &self,
         javascript: FPDF_JAVASCRIPT_ACTION,
         buffer: *mut FPDF_WCHAR,
@@ -5572,23 +5887,27 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the JavaScript action name in bytes.
     #[allow(non_snake_case)]
-    fn FPDFJavaScriptAction_GetScript(
+    unsafe fn FPDFJavaScriptAction_GetScript(
         &self,
         javascript: FPDF_JAVASCRIPT_ACTION,
         buffer: *mut FPDF_WCHAR,
         buflen: c_ulong,
     ) -> c_ulong;
 
-    /// Returns a pointer to the default character set to TT Font name map. The map is an array of
-    /// FPDF_CharsetFontMap structs, with its end indicated by a { -1, NULL } entry.
+    /// Returns a pointer to the default character set to TT Font name map. The map is an
+    /// array of `FPDF_CharsetFontMap` structs, with its end indicated by a { -1, NULL } entry.
     /// Returns a pointer to the Charset Font Map. Note: once [PdfiumLibraryBindings::FPDF_GetDefaultTTFMapCount]
     /// and [PdfiumLibraryBindings::FPDF_GetDefaultTTFMapEntry] are no longer experimental,
     /// this API will be marked as deprecated. See: <https://crbug.com/348468114>
     #[allow(non_snake_case)]
-    fn FPDF_GetDefaultTTFMap(&self) -> *const FPDF_CharsetFontMap;
+    unsafe fn FPDF_GetDefaultTTFMap(&self) -> *const FPDF_CharsetFontMap;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -5601,10 +5920,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ))]
     /// Returns the number of entries in the default character set to TT Font name map.
     #[allow(non_snake_case)]
-    fn FPDF_GetDefaultTTFMapCount(&self) -> usize;
+    unsafe fn FPDF_GetDefaultTTFMapCount(&self) -> usize;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -5622,7 +5945,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns a pointer to the entry, if it is in the map, or `NULL` if the index is out
     /// of bounds.
     #[allow(non_snake_case)]
-    fn FPDF_GetDefaultTTFMapEntry(&self, index: usize) -> *const FPDF_CharsetFontMap;
+    unsafe fn FPDF_GetDefaultTTFMapEntry(&self, index: usize) -> *const FPDF_CharsetFontMap;
 
     /// Adds a system font to the list in PDFium.
     ///
@@ -5634,7 +5957,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `charset`   -   Font character set. See above defined constants.
     #[allow(non_snake_case)]
-    fn FPDF_AddInstalledFont(&self, mapper: *mut c_void, face: &str, charset: c_int);
+    unsafe fn FPDF_AddInstalledFont(&self, mapper: *mut c_void, face: &str, charset: c_int);
 
     /// Sets the system font info interface into PDFium.
     ///
@@ -5646,7 +5969,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Call this with `NULL` to tell PDFium to stop using a previously set `FPDF_SYSFONTINFO`.
     #[allow(non_snake_case)]
-    fn FPDF_SetSystemFontInfo(&self, font_info: *mut FPDF_SYSFONTINFO);
+    unsafe fn FPDF_SetSystemFontInfo(&self, font_info: *mut FPDF_SYSFONTINFO);
 
     /// Gets default system font info interface for current platform.
     ///
@@ -5658,7 +5981,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// of system font info interface. The default implementation can be passed to
     /// [PdfiumLibraryBindings::FPDF_SetSystemFontInfo].
     #[allow(non_snake_case)]
-    fn FPDF_GetDefaultSystemFontInfo(&self) -> *mut FPDF_SYSFONTINFO;
+    unsafe fn FPDF_GetDefaultSystemFontInfo(&self) -> *mut FPDF_SYSFONTINFO;
 
     /// Frees a default system font info interface.
     ///
@@ -5667,7 +5990,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// This function should be called on the output from
     /// [PdfiumLibraryBindings::FPDF_GetDefaultSystemFontInfo] once it is no longer needed.
     #[allow(non_snake_case)]
-    fn FPDF_FreeDefaultSystemFontInfo(&self, font_info: *mut FPDF_SYSFONTINFO);
+    unsafe fn FPDF_FreeDefaultSystemFontInfo(&self, font_info: *mut FPDF_SYSFONTINFO);
 
     /// Gets the first child of `bookmark`, or the first top-level bookmark item.
     ///
@@ -5681,7 +6004,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Note that another name for the bookmarks is the document outline, as
     /// described in ISO 32000-1:2008, section 12.3.3.
     #[allow(non_snake_case)]
-    fn FPDFBookmark_GetFirstChild(
+    unsafe fn FPDFBookmark_GetFirstChild(
         &self,
         document: FPDF_DOCUMENT,
         bookmark: FPDF_BOOKMARK,
@@ -5699,7 +6022,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Note that the caller is responsible for handling circular bookmark
     /// references, as may arise from malformed documents.
     #[allow(non_snake_case)]
-    fn FPDFBookmark_GetNextSibling(
+    unsafe fn FPDFBookmark_GetNextSibling(
         &self,
         document: FPDF_DOCUMENT,
         bookmark: FPDF_BOOKMARK,
@@ -5721,7 +6044,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
     /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFBookmark_GetTitle(
+    unsafe fn FPDFBookmark_GetTitle(
         &self,
         bookmark: FPDF_BOOKMARK,
         buffer: *mut c_void,
@@ -5738,7 +6061,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// default (closed state). Please refer to PDF 32000-1:2008, Table 153.
     /// Returns 0 if the bookmark has no children or is invalid.
     #[allow(non_snake_case)]
-    fn FPDFBookmark_GetCount(&self, bookmark: FPDF_BOOKMARK) -> c_int;
+    unsafe fn FPDFBookmark_GetCount(&self, bookmark: FPDF_BOOKMARK) -> c_int;
 
     /// Finds the bookmark with `title` in `document`.
     ///
@@ -5754,7 +6077,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFBookmark_Find_str].
     #[allow(non_snake_case)]
-    fn FPDFBookmark_Find(&self, document: FPDF_DOCUMENT, title: FPDF_WIDESTRING) -> FPDF_BOOKMARK;
+    unsafe fn FPDFBookmark_Find(
+        &self,
+        document: FPDF_DOCUMENT,
+        title: FPDF_WIDESTRING,
+    ) -> FPDF_BOOKMARK;
 
     /// A [&str]-friendly helper function for [PdfiumLibraryBindings::FPDFBookmark_Find].
     ///
@@ -5770,7 +6097,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// multiple bookmarks have the same `title`.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFBookmark_Find_str(&self, document: FPDF_DOCUMENT, title: &str) -> FPDF_BOOKMARK {
+    unsafe fn FPDFBookmark_Find_str(&self, document: FPDF_DOCUMENT, title: &str) -> FPDF_BOOKMARK {
         self.FPDFBookmark_Find(
             document,
             get_pdfium_utf16le_bytes_from_str(title).as_ptr() as FPDF_WIDESTRING,
@@ -5786,7 +6113,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the handle to the destination data, or `NULL` if no destination is
     /// associated with `bookmark`.
     #[allow(non_snake_case)]
-    fn FPDFBookmark_GetDest(&self, document: FPDF_DOCUMENT, bookmark: FPDF_BOOKMARK) -> FPDF_DEST;
+    unsafe fn FPDFBookmark_GetDest(
+        &self,
+        document: FPDF_DOCUMENT,
+        bookmark: FPDF_BOOKMARK,
+    ) -> FPDF_DEST;
 
     /// Gets the action associated with `bookmark`.
     ///
@@ -5798,10 +6129,55 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If this function returns a valid handle, it is valid as long as `bookmark` is
     /// valid.
     ///
-    /// If this function returns `NULL`, `FPDFBookmark_GetDest()` should be called to get
-    /// the `bookmark` destination data.
+    /// If this function returns `NULL`, [PdfiumLibraryBindings::FPDFBookmark_GetDest] should
+    /// be called to get the `bookmark` destination data.
     #[allow(non_snake_case)]
-    fn FPDFBookmark_GetAction(&self, bookmark: FPDF_BOOKMARK) -> FPDF_ACTION;
+    unsafe fn FPDFBookmark_GetAction(&self, bookmark: FPDF_BOOKMARK) -> FPDF_ACTION;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets the color of a bookmark.
+    ///
+    ///    `bookmark` - handle to a bookmark.
+    ///
+    ///    `R`        - pointer to a float to receive the red component [0.0 - 1.0].
+    ///
+    ///    `G`        - pointer to a float to receive the green component [0.0 - 1.0].
+    ///
+    ///    `B`        - pointer to a float to receive the blue component [0.0 - 1.0].
+    ///
+    /// Returns `true` on success, in which case `R`, `G`, and `B` are updated.
+    /// Returns `false` on failure, if the bookmark is invalid, output for `R`, `G` and `B`
+    /// aren't in the range, or if the bookmark does not specify a color.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFBookmark_GetColor(
+        &self,
+        bookmark: FPDF_BOOKMARK,
+        R: *mut c_float,
+        G: *mut c_float,
+        B: *mut c_float,
+    ) -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets the text style of a bookmark.
+    ///
+    ///    `bookmark` - handle to a bookmark.
+    ///
+    /// Returns the style as an integer, in line with ISO 32000-1:2008 Table 154.
+    /// The first bit is used to indicate whether the text is italic. The second bit is used
+    /// to indicate whether the text is bold.
+    ///
+    /// Returns `0` if the bookmark doesn't have styling or if the handle is invalid.
+    /// Parsing this value to apply styles remains the responsibility of the embedder.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFBookmark_GetStyle(&self, bookmark: FPDF_BOOKMARK) -> c_int;
 
     /// Gets the type of `action`.
     ///
@@ -5814,7 +6190,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   - `PDFACTION_URI`
     ///   - `PDFACTION_LAUNCH`
     #[allow(non_snake_case)]
-    fn FPDFAction_GetType(&self, action: FPDF_ACTION) -> c_ulong;
+    unsafe fn FPDFAction_GetType(&self, action: FPDF_ACTION) -> c_ulong;
 
     /// Gets the destination of `action`.
     ///
@@ -5827,10 +6203,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// because the arguments were bad or the action was of the wrong type.
     ///
     /// In the case of `PDFACTION_REMOTEGOTO`, you must first call
-    /// `FPDFAction_GetFilePath()`, then load the document at that path, then pass
+    /// [PdfiumLibraryBindings::FPDFAction_GetFilePath], then load the document at that path, then pass
     /// the document handle from that document as `document` to `FPDFAction_GetDest()`.
     #[allow(non_snake_case)]
-    fn FPDFAction_GetDest(&self, document: FPDF_DOCUMENT, action: FPDF_ACTION) -> FPDF_DEST;
+    unsafe fn FPDFAction_GetDest(&self, document: FPDF_DOCUMENT, action: FPDF_ACTION) -> FPDF_DEST;
 
     /// Gets the file path of `action`.
     ///
@@ -5849,7 +6225,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If `buflen` is less than the returned length, or `buffer` is `NULL`, `buffer`
     /// will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFAction_GetFilePath(
+    unsafe fn FPDFAction_GetFilePath(
         &self,
         action: FPDF_ACTION,
         buffer: *mut c_void,
@@ -5883,7 +6259,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// used UTF-8. As of this writing, this API reverted back to its original
     /// behavior prior to commit d609e84cee.
     #[allow(non_snake_case)]
-    fn FPDFAction_GetURIPath(
+    unsafe fn FPDFAction_GetURIPath(
         &self,
         document: FPDF_DOCUMENT,
         action: FPDF_ACTION,
@@ -5899,7 +6275,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the 0-based page index containing `dest`. Returns -1 on error.
     #[allow(non_snake_case)]
-    fn FPDFDest_GetDestPageIndex(&self, document: FPDF_DOCUMENT, dest: FPDF_DEST) -> c_int;
+    unsafe fn FPDFDest_GetDestPageIndex(&self, document: FPDF_DOCUMENT, dest: FPDF_DEST) -> c_int;
 
     /// Gets the view (fit type) specified by `dest`.
     ///
@@ -5913,7 +6289,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns one of the `PDFDEST_VIEW_*` constants, or `PDFDEST_VIEW_UNKNOWN_MODE` if
     /// `dest` does not specify a view.
     #[allow(non_snake_case)]
-    fn FPDFDest_GetView(
+    unsafe fn FPDFDest_GetView(
         &self,
         dest: FPDF_DEST,
         pNumParams: *mut c_ulong,
@@ -5943,7 +6319,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// `hasYVal`, or `hasZoomVal` flags are true.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFDest_GetLocationInPage(
+    unsafe fn FPDFDest_GetLocationInPage(
         &self,
         dest: FPDF_DEST,
         hasXVal: *mut FPDF_BOOL,
@@ -5965,9 +6341,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns a handle to the link, or `NULL` if no link found at the given point.
     ///
     /// You can convert coordinates from screen coordinates to page coordinates using
-    /// `FPDF_DeviceToPage()`.
+    /// [PdfiumLibraryBindings::FPDF_DeviceToPage].
     #[allow(non_snake_case)]
-    fn FPDFLink_GetLinkAtPoint(&self, page: FPDF_PAGE, x: c_double, y: c_double) -> FPDF_LINK;
+    unsafe fn FPDFLink_GetLinkAtPoint(
+        &self,
+        page: FPDF_PAGE,
+        x: c_double,
+        y: c_double,
+    ) -> FPDF_LINK;
 
     /// Finds the Z-order of link at point (`x`, `y`) on `page`.
     ///
@@ -5981,9 +6362,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Larger Z-order numbers are closer to the front.
     ///
     /// You can convert coordinates from screen coordinates to page coordinates using
-    /// `FPDF_DeviceToPage()`.
+    /// [PdfiumLibraryBindings::FPDF_DeviceToPage].
     #[allow(non_snake_case)]
-    fn FPDFLink_GetLinkZOrderAtPoint(&self, page: FPDF_PAGE, x: c_double, y: c_double) -> c_int;
+    unsafe fn FPDFLink_GetLinkZOrderAtPoint(
+        &self,
+        page: FPDF_PAGE,
+        x: c_double,
+        y: c_double,
+    ) -> c_int;
 
     /// Gets destination info for `link`.
     ///
@@ -5992,10 +6378,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `link`     - handle to the link.
     ///
     /// Returns a handle to the destination, or `NULL` if there is no destination
-    /// associated with the link. In this case, you should call `FPDFLink_GetAction()`
+    /// associated with the link. In this case, you should call [PdfiumLibraryBindings::FPDFLink_GetAction]
     /// to retrieve the action associated with `link`.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetDest(&self, document: FPDF_DOCUMENT, link: FPDF_LINK) -> FPDF_DEST;
+    unsafe fn FPDFLink_GetDest(&self, document: FPDF_DOCUMENT, link: FPDF_LINK) -> FPDF_DEST;
 
     /// Gets action info for `link`.
     ///
@@ -6005,7 +6391,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If this function returns a valid handle, it is valid as long as `link` is
     /// valid.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetAction(&self, link: FPDF_LINK) -> FPDF_ACTION;
+    unsafe fn FPDFLink_GetAction(&self, link: FPDF_LINK) -> FPDF_ACTION;
 
     /// Enumerates all the link annotations in `page`.
     ///
@@ -6016,9 +6402,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `link_annot` - the link handle for `startPos`.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFLink_Enumerate(
+    unsafe fn FPDFLink_Enumerate(
         &self,
         page: FPDF_PAGE,
         start_pos: *mut c_int,
@@ -6034,7 +6420,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns `FPDF_ANNOTATION` from the `FPDF_LINK` or `NULL` on failure,
     /// if the input link annot or page is `NULL`.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetAnnot(&self, page: FPDF_PAGE, link_annot: FPDF_LINK) -> FPDF_ANNOTATION;
+    unsafe fn FPDFLink_GetAnnot(&self, page: FPDF_PAGE, link_annot: FPDF_LINK) -> FPDF_ANNOTATION;
 
     /// Gets the rectangle for `link_annot`.
     ///
@@ -6042,9 +6428,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `rect`       - the annotation rectangle.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetAnnotRect(&self, link_annot: FPDF_LINK, rect: *mut FS_RECTF) -> FPDF_BOOL;
+    unsafe fn FPDFLink_GetAnnotRect(&self, link_annot: FPDF_LINK, rect: *mut FS_RECTF)
+        -> FPDF_BOOL;
 
     /// Gets the count of quadrilateral points to the `link_annot`.
     ///
@@ -6052,7 +6439,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the count of quadrilateral points.
     #[allow(non_snake_case)]
-    fn FPDFLink_CountQuadPoints(&self, link_annot: FPDF_LINK) -> c_int;
+    unsafe fn FPDFLink_CountQuadPoints(&self, link_annot: FPDF_LINK) -> c_int;
 
     /// Gets the quadrilateral points for the specified `quad_index` in `link_annot`.
     ///
@@ -6062,9 +6449,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `quad_points` - receives the quadrilateral points.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetQuadPoints(
+    unsafe fn FPDFLink_GetQuadPoints(
         &self,
         link_annot: FPDF_LINK,
         quad_index: c_int,
@@ -6084,7 +6471,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   If this function returns a valid handle, it is valid as long as `page` is
     ///   valid.
     #[allow(non_snake_case)]
-    fn FPDF_GetPageAAction(&self, page: FPDF_PAGE, aa_type: c_int) -> FPDF_ACTION;
+    unsafe fn FPDF_GetPageAAction(&self, page: FPDF_PAGE, aa_type: c_int) -> FPDF_ACTION;
 
     /// Gets the file identifier defined in the trailer of `document`.
     ///
@@ -6103,7 +6490,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// terminator.  If `buflen` is less than the returned length, or `buffer` is
     /// `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_GetFileIdentifier(
+    unsafe fn FPDF_GetFileIdentifier(
         &self,
         document: FPDF_DOCUMENT,
         id_type: FPDF_FILEIDTYPE,
@@ -6136,7 +6523,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// it must have returned `PDF_FORM_AVAIL` or `PDF_FORM_NOTEXIST`. Before that, there
     /// is no guarantee the metadata has been loaded.
     #[allow(non_snake_case)]
-    fn FPDF_GetMetaText(
+    unsafe fn FPDF_GetMetaText(
         &self,
         document: FPDF_DOCUMENT,
         tag: &str,
@@ -6160,7 +6547,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// bytes of zeros indicating the end of the string.  If `buflen` is less than
     /// the returned length, or `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_GetPageLabel(
+    unsafe fn FPDF_GetPageLabel(
         &self,
         document: FPDF_DOCUMENT,
         page_index: c_int,
@@ -6175,7 +6562,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of valid packets, or `-1` on error.
     #[allow(non_snake_case)]
-    fn FPDF_GetXFAPacketCount(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDF_GetXFAPacketCount(&self, document: FPDF_DOCUMENT) -> c_int;
 
     #[cfg(feature = "pdfium_enable_xfa")]
     /// Gets the name of a packet in the XFA array.
@@ -6195,7 +6582,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// equal to the length of the packet name. The packet name includes a terminating `NUL` character.
     /// `buffer` is unmodified on error.
     #[allow(non_snake_case)]
-    fn FPDF_GetXFAPacketName(
+    unsafe fn FPDF_GetXFAPacketName(
         &self,
         document: FPDF_DOCUMENT,
         index: c_int,
@@ -6217,7 +6604,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_buflen` - pointer to the variable that will receive the minimum
     ///                   buffer size needed to contain the content of the XFA packet.
     ///
-    /// Returns `true` if the operation succeeded, `false` if not.
+    /// Returns `TRUE` if the operation succeeded, `FALSE` if not.
     ///
     /// `document` must be valid and `index` must be in the range `[0, N)`, where `N` is
     /// the value returned by [PdfiumLibraryBindings::FPDF_GetXFAPacketCount].
@@ -6227,7 +6614,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Callers must check both the return value and that the input `buflen` is no less than
     /// the returned `out_buflen` before using the data in `buffer`.
     #[allow(non_snake_case)]
-    fn FPDF_GetXFAPacketContent(
+    unsafe fn FPDF_GetXFAPacketContent(
         &self,
         document: FPDF_DOCUMENT,
         index: c_int,
@@ -6244,7 +6631,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns a `NUL`-terminated string of the form `--flag1 --flag2`.
     /// The caller must not attempt to modify or free the result.
     #[allow(non_snake_case)]
-    fn FPDF_GetRecommendedV8Flags(&self) -> *const c_char;
+    unsafe fn FPDF_GetRecommendedV8Flags(&self) -> *const c_char;
 
     #[cfg(feature = "pdfium_enable_v8")]
     #[cfg(not(target_arch = "wasm32"))] // pdfium_enable_v8 feature not supported on WASM
@@ -6257,17 +6644,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// `FPDF_LIBRARY_CONFIG::m_pIsolate`. Can only be called when the library is in an
     /// uninitialized or destroyed state.
     #[allow(non_snake_case)]
-    fn FPDF_GetArrayBufferAllocatorSharedInstance(&self) -> *mut c_void;
+    unsafe fn FPDF_GetArrayBufferAllocatorSharedInstance(&self) -> *mut c_void;
 
     #[cfg(feature = "pdfium_enable_xfa")]
     /// A helper function to initialize a `FPDF_BSTR`.
     #[allow(non_snake_case)]
-    fn FPDF_BStr_Init(&self, bstr: *mut FPDF_BSTR) -> FPDF_RESULT;
+    unsafe fn FPDF_BStr_Init(&self, bstr: *mut FPDF_BSTR) -> FPDF_RESULT;
 
     #[cfg(feature = "pdfium_enable_xfa")]
     /// A helper function to copy string data into the `FPDF_BSTR`.
     #[allow(non_snake_case)]
-    fn FPDF_BStr_Set(
+    unsafe fn FPDF_BStr_Set(
         &self,
         bstr: *mut FPDF_BSTR,
         cstr: *const c_char,
@@ -6277,7 +6664,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     #[cfg(feature = "pdfium_enable_xfa")]
     /// A helper function to clear a `FPDF_BSTR`.
     #[allow(non_snake_case)]
-    fn FPDF_BStr_Clear(&self, bstr: *mut FPDF_BSTR) -> FPDF_RESULT;
+    unsafe fn FPDF_BStr_Clear(&self, bstr: *mut FPDF_BSTR) -> FPDF_RESULT;
 
     /// Prepares information about all characters in a page.
     ///
@@ -6288,14 +6675,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Application must call [PdfiumLibraryBindings::FPDFText_ClosePage] to release the
     /// text page information.
     #[allow(non_snake_case)]
-    fn FPDFText_LoadPage(&self, page: FPDF_PAGE) -> FPDF_TEXTPAGE;
+    unsafe fn FPDFText_LoadPage(&self, page: FPDF_PAGE) -> FPDF_TEXTPAGE;
 
     /// Releases all resources allocated for a text page information structure.
     ///
     ///    `text_page`   -   handle to a text page information structure.
     ///                      Returned by [PdfiumLibraryBindings::FPDFText_LoadPage].
     #[allow(non_snake_case)]
-    fn FPDFText_ClosePage(&self, text_page: FPDF_TEXTPAGE);
+    unsafe fn FPDFText_ClosePage(&self, text_page: FPDF_TEXTPAGE);
 
     /// Gets the number of characters in a page.
     ///
@@ -6310,7 +6697,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// We will use the index parameters in many of the `FPDFTEXT` functions. The
     /// first character in the page has an index value of zero.
     #[allow(non_snake_case)]
-    fn FPDFText_CountChars(&self, text_page: FPDF_TEXTPAGE) -> c_int;
+    unsafe fn FPDFText_CountChars(&self, text_page: FPDF_TEXTPAGE) -> c_int;
 
     /// Gets the Unicode of a character in a page.
     ///
@@ -6322,10 +6709,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the Unicode of the particular character. If a character is not encoded in
     /// Unicode and Foxit engine can't convert to Unicode, the return value will be zero.
     #[allow(non_snake_case)]
-    fn FPDFText_GetUnicode(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_uint;
+    unsafe fn FPDFText_GetUnicode(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_uint;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -6346,7 +6737,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The returned text object, if non-`NULL`, is of type `FPDF_PAGEOBJ_TEXT`.
     /// The caller does not own the returned object.
     #[allow(non_snake_case)]
-    fn FPDFText_GetTextObject(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> FPDF_PAGEOBJECT;
+    unsafe fn FPDFText_GetTextObject(
+        &self,
+        text_page: FPDF_TEXTPAGE,
+        index: c_int,
+    ) -> FPDF_PAGEOBJECT;
 
     /// Returns whether or not a character in a page is generated by PDFium.
     ///
@@ -6358,10 +6753,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns `1` if the character is generated by PDFium, `0` if the character is not
     /// generated by PDFium, or `-1` if there was an error.
     #[allow(non_snake_case)]
-    fn FPDFText_IsGenerated(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
+    unsafe fn FPDFText_IsGenerated(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -6394,7 +6793,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns `1` if the character is a hyphen, `0` if the character is not a hyphen,
     /// or `-1` if there was an error.
     #[allow(non_snake_case)]
-    fn FPDFText_IsHyphen(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
+    unsafe fn FPDFText_IsHyphen(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
 
     /// Returns whether or not a character in a page has an invalid unicode mapping.
     ///
@@ -6406,7 +6805,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns `1` if the character has an invalid unicode mapping, `0` if the character
     /// has no known unicode mapping issues, or `-1` if there was an error.
     #[allow(non_snake_case)]
-    fn FPDFText_HasUnicodeMapError(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
+    unsafe fn FPDFText_HasUnicodeMapError(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
 
     /// Gets the font size of a particular character.
     ///
@@ -6418,7 +6817,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the font size of the particular character, measured in points (about 1/72 inch).
     /// This is the typographic size of the font (so called "em size").
     #[allow(non_snake_case)]
-    fn FPDFText_GetFontSize(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_double;
+    unsafe fn FPDFText_GetFontSize(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_double;
 
     /// Gets the font name and flags of a particular character.
     ///
@@ -6440,7 +6839,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// font name, `flags` is set to the font flags. `buffer` is in UTF-8 encoding.
     /// Returns `0` on failure.
     #[allow(non_snake_case)]
-    fn FPDFText_GetFontInfo(
+    unsafe fn FPDFText_GetFontInfo(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6460,7 +6859,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// is invalid, if `index` is out of bounds, or if the character's text object is
     /// undefined, return `-1`.
     #[allow(non_snake_case)]
-    fn FPDFText_GetFontWeight(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
+    unsafe fn FPDFText_GetFontWeight(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_int;
 
     #[cfg(any(
         feature = "pdfium_6569",
@@ -6489,7 +6888,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// `FPDF_TEXT_RENDERMODE`. If `text_page` is invalid, if `index` is out of bounds,
     /// or if the text object is undefined, then returns `FPDF_TEXTRENDERMODE_UNKNOWN`.
     #[allow(non_snake_case)]
-    fn FPDFText_GetTextRenderMode(
+    unsafe fn FPDFText_GetTextRenderMode(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6516,7 +6915,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns whether the call succeeded. If false, `R`, `G`, `B` and `A` are unchanged.
     #[allow(non_snake_case)]
-    fn FPDFText_GetFillColor(
+    unsafe fn FPDFText_GetFillColor(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6547,7 +6946,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns whether the call succeeded. If false, `R`, `G`, `B` and `A` are unchanged.
     #[allow(non_snake_case)]
-    fn FPDFText_GetStrokeColor(
+    unsafe fn FPDFText_GetStrokeColor(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6568,7 +6967,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// equal to `0`. If `text_page` is invalid, or if `index` is out of bounds,
     /// then returns `-1`.
     #[allow(non_snake_case)]
-    fn FPDFText_GetCharAngle(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_float;
+    unsafe fn FPDFText_GetCharAngle(&self, text_page: FPDF_TEXTPAGE, index: c_int) -> c_float;
 
     /// Gets bounding box of a particular character.
     ///
@@ -6589,13 +6988,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `top`         -   Pointer to a double number receiving top position of
     ///                      the character box.
     ///
-    /// On success, returns `true` and fills in `left`, `right`, `bottom`, and `top`.
-    /// If `text_page` is invalid, or if `index` is out of bounds, then returns `false`,
+    /// On success, returns `FALSE` and fills in `left`, `right`, `bottom`, and `top`.
+    /// If `text_page` is invalid, or if `index` is out of bounds, then returns `FALSE`,
     /// and the out parameters remain unmodified.
     ///
     /// All positions are measured in PDF user space.
     #[allow(non_snake_case)]
-    fn FPDFText_GetCharBox(
+    unsafe fn FPDFText_GetCharBox(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6615,13 +7014,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `rect`        -   Pointer to a `FS_RECTF` receiving the character box.
     ///
-    /// On success, returns `true` and fills in `rect`. If `text_page` is invalid, or if
-    /// `index` is out of bounds, then returns `false`, and the `rect` out parameter
+    /// On success, returns `TRUE` and fills in `rect`. If `text_page` is invalid, or if
+    /// `index` is out of bounds, then returns `FALSE`, and the `rect` out parameter
     /// remains unmodified.
     ///
     /// All positions are measured in PDF "user space".
     #[allow(non_snake_case)]
-    fn FPDFText_GetLooseCharBox(
+    unsafe fn FPDFText_GetLooseCharBox(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6637,11 +7036,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `matrix`      -   Pointer to a `FS_MATRIX` receiving the transformation matrix.
     ///
-    /// On success, returns `true` and fills in `matrix`. If `text_page` is invalid, or if
-    /// `index` is out of bounds, or if `matrix` is `NULL`, then returns `false`, and
+    /// On success, returns `TRUE` and fills in `matrix`. If `text_page` is invalid, or if
+    /// `index` is out of bounds, or if `matrix` is `NULL`, then returns `FALSE`, and
     /// `matrix` remains unmodified.
     #[allow(non_snake_case)]
-    fn FPDFText_GetMatrix(
+    unsafe fn FPDFText_GetMatrix(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6665,7 +7064,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// All positions are measured in PDF "user space".
     #[allow(non_snake_case)]
-    fn FPDFText_GetCharOrigin(
+    unsafe fn FPDFText_GetCharOrigin(
         &self,
         text_page: FPDF_TEXTPAGE,
         index: c_int,
@@ -6692,7 +7091,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If there is no character at or nearby the point, the return value will be `-1`.
     /// If an error occurs, `-3` will be returned.
     #[allow(non_snake_case)]
-    fn FPDFText_GetCharIndexAtPos(
+    unsafe fn FPDFText_GetCharIndexAtPos(
         &self,
         text_page: FPDF_TEXTPAGE,
         x: c_double,
@@ -6722,7 +7121,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// a cropbox. To filter out the characters outside of the cropbox, use
     /// [PdfiumLibraryBindings::FPDF_GetPageBoundingBox] and [PdfiumLibraryBindings::FPDFText_GetCharBox].
     #[allow(non_snake_case)]
-    fn FPDFText_GetText(
+    unsafe fn FPDFText_GetText(
         &self,
         text_page: FPDF_TEXTPAGE,
         start_index: c_int,
@@ -6747,7 +7146,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// can be highlighted. The `FPDFText_*` functions will automatically merge small character
     /// boxes into bigger one if those characters are on the same line and use same font settings.
     #[allow(non_snake_case)]
-    fn FPDFText_CountRects(
+    unsafe fn FPDFText_CountRects(
         &self,
         text_page: FPDF_TEXTPAGE,
         start_index: c_int,
@@ -6770,12 +7169,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `bottom`      -   Pointer to a double value receiving the rectangle bottom boundary.
     ///
-    /// On success, returns `true` and fills in `left`, `top`, `right`, and `bottom`.
-    /// If `text_page` is invalid then returns `false`, and the out parameters remain unmodified.
-    /// If `text_page` is valid but `rect_index` is out of bounds, then returns `false`
+    /// On success, returns `TRUE` and fills in `left`, `top`, `right`, and `bottom`.
+    /// If `text_page` is invalid then returns `FALSE`, and the out parameters remain unmodified.
+    /// If `text_page` is valid but `rect_index` is out of bounds, then returns `FALSE`
     ///  and sets the out parameters to `0`.
     #[allow(non_snake_case)]
-    fn FPDFText_GetRect(
+    unsafe fn FPDFText_GetRect(
         &self,
         text_page: FPDF_TEXTPAGE,
         rect_index: c_int,
@@ -6814,7 +7213,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// a split surrogate in that case.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFText_GetBoundedText(
+    unsafe fn FPDFText_GetBoundedText(
         &self,
         text_page: FPDF_TEXTPAGE,
         left: c_double,
@@ -6842,7 +7241,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFText_FindStart_str].
     #[allow(non_snake_case)]
-    fn FPDFText_FindStart(
+    unsafe fn FPDFText_FindStart(
         &self,
         text_page: FPDF_TEXTPAGE,
         findwhat: FPDF_WIDESTRING,
@@ -6866,7 +7265,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns a handle for the search context. [PdfiumLibraryBindings::FPDFText_FindClose]
     /// must be called to release this handle.
     #[allow(non_snake_case)]
-    fn FPDFText_FindStart_str(
+    unsafe fn FPDFText_FindStart_str(
         &self,
         text_page: FPDF_TEXTPAGE,
         findwhat: &str,
@@ -6888,7 +7287,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns whether or not a match is found.
     #[allow(non_snake_case)]
-    fn FPDFText_FindNext(&self, handle: FPDF_SCHHANDLE) -> FPDF_BOOL;
+    unsafe fn FPDFText_FindNext(&self, handle: FPDF_SCHHANDLE) -> FPDF_BOOL;
 
     /// Searches in the direction from page end to start.
     ///
@@ -6897,7 +7296,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns whether or not a match is found.
     #[allow(non_snake_case)]
-    fn FPDFText_FindPrev(&self, handle: FPDF_SCHHANDLE) -> FPDF_BOOL;
+    unsafe fn FPDFText_FindPrev(&self, handle: FPDF_SCHHANDLE) -> FPDF_BOOL;
 
     /// Gets the starting character index of the search result.
     ///
@@ -6906,7 +7305,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the index for the starting character.
     #[allow(non_snake_case)]
-    fn FPDFText_GetSchResultIndex(&self, handle: FPDF_SCHHANDLE) -> c_int;
+    unsafe fn FPDFText_GetSchResultIndex(&self, handle: FPDF_SCHHANDLE) -> c_int;
 
     /// Gets the number of matched characters in the search result.
     ///
@@ -6915,14 +7314,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of matched characters.
     #[allow(non_snake_case)]
-    fn FPDFText_GetSchCount(&self, handle: FPDF_SCHHANDLE) -> c_int;
+    unsafe fn FPDFText_GetSchCount(&self, handle: FPDF_SCHHANDLE) -> c_int;
 
     /// Releases a search context.
     ///
     ///    `handle`      -   A search context handle returned by
     ///                      [PdfiumLibraryBindings::FPDFText_FindStart].
     #[allow(non_snake_case)]
-    fn FPDFText_FindClose(&self, handle: FPDF_SCHHANDLE);
+    unsafe fn FPDFText_FindClose(&self, handle: FPDF_SCHHANDLE);
 
     /// Prepares information about weblinks in a page.
     ///
@@ -6939,7 +7338,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// [PdfiumLibraryBindings::FPDFLink_CloseWebLinks] must be called to release resources.
     #[allow(non_snake_case)]
-    fn FPDFLink_LoadWebLinks(&self, text_page: FPDF_TEXTPAGE) -> FPDF_PAGELINK;
+    unsafe fn FPDFLink_LoadWebLinks(&self, text_page: FPDF_TEXTPAGE) -> FPDF_PAGELINK;
 
     /// Counts the number of detected web links.
     ///
@@ -6947,7 +7346,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the umber of detected web links.
     #[allow(non_snake_case)]
-    fn FPDFLink_CountWebLinks(&self, link_page: FPDF_PAGELINK) -> c_int;
+    unsafe fn FPDFLink_CountWebLinks(&self, link_page: FPDF_PAGELINK) -> c_int;
 
     /// Gets the URL information for a detected web link.
     ///
@@ -6968,7 +7367,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// If `link_index` does not correspond to a valid link, then the result is an empty string.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetURL(
+    unsafe fn FPDFLink_GetURL(
         &self,
         link_page: FPDF_PAGELINK,
         link_index: c_int,
@@ -6985,7 +7384,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the number of rectangular areas for the link. If `link_index` does not
     /// correspond to a valid link, then returns `0`.
     #[allow(non_snake_case)]
-    fn FPDFLink_CountRects(&self, link_page: FPDF_PAGELINK, link_index: c_int) -> c_int;
+    unsafe fn FPDFLink_CountRects(&self, link_page: FPDF_PAGELINK, link_index: c_int) -> c_int;
 
     /// Gets the boundaries of one rectangular area for a given link.
     ///
@@ -7003,12 +7402,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `bottom`      -   Pointer to a double value receiving the rectangle bottom boundary.
     ///
-    /// On success, returns `true` and fills in `left`, `top`, `right`, and `bottom`.
+    /// On success, returns `TRUE` and fills in `left`, `top`, `right`, and `bottom`.
     /// If `link_page` is invalid or if `link_index` does not correspond to a valid link,
-    /// then returns `false`, and the out parameters remain unmodified.
+    /// then returns `FALSE`, and the out parameters remain unmodified.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFLink_GetRect(
+    unsafe fn FPDFLink_GetRect(
         &self,
         link_page: FPDF_PAGELINK,
         link_index: c_int,
@@ -7029,11 +7428,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `char_count`        -   pointer to int receiving the char count
     ///
-    /// On success, returns `true` and fills in `start_char_index` and `char_count`.
+    /// On success, returns `TRUE` and fills in `start_char_index` and `char_count`.
     /// If `link_page` is invalid or if `link_index` does not correspond to a valid link,
-    /// then returns `false` and the out parameters remain unmodified.
+    /// then returns `FALSE` and the out parameters remain unmodified.
     #[allow(non_snake_case)]
-    fn FPDFLink_GetTextRange(
+    unsafe fn FPDFLink_GetTextRange(
         &self,
         link_page: FPDF_PAGELINK,
         link_index: c_int,
@@ -7045,7 +7444,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `link_page`   -   Handle returned by [PdfiumLibraryBindings::FPDFLink_LoadWebLinks].
     #[allow(non_snake_case)]
-    fn FPDFLink_CloseWebLinks(&self, link_page: FPDF_PAGELINK);
+    unsafe fn FPDFLink_CloseWebLinks(&self, link_page: FPDF_PAGELINK);
 
     /// Gets the decoded data from the thumbnail of `page`, if it exists.
     ///
@@ -7059,7 +7458,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// decoded data. Returns the size of the decoded data, or `0` if thumbnail does not exist.
     /// Optionally, pass `NULL` to just retrieve the size of the buffer needed.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetDecodedThumbnailData(
+    unsafe fn FPDFPage_GetDecodedThumbnailData(
         &self,
         page: FPDF_PAGE,
         buffer: *mut c_void,
@@ -7078,7 +7477,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// raw data. Returns the size of the raw data, or `0` if thumbnail does not exist.
     /// Optionally, pass `NULL` to just retrieve the size of the buffer needed.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetRawThumbnailData(
+    unsafe fn FPDFPage_GetRawThumbnailData(
         &self,
         page: FPDF_PAGE,
         buffer: *mut c_void,
@@ -7091,7 +7490,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `NULL` if unable to access the thumbnail's stream.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetThumbnailAsBitmap(&self, page: FPDF_PAGE) -> FPDF_BITMAP;
+    unsafe fn FPDFPage_GetThumbnailAsBitmap(&self, page: FPDF_PAGE) -> FPDF_BITMAP;
 
     /// Gets the number of page objects inside `form_object`.
     ///
@@ -7099,7 +7498,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of objects in `form_object` on success, or `-1` on error.
     #[allow(non_snake_case)]
-    fn FPDFFormObj_CountObjects(&self, form_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFFormObj_CountObjects(&self, form_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Gets the page object in `form_object` at `index`.
     ///
@@ -7109,7 +7508,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the handle to the page object, or `NULL` on error.
     #[allow(non_snake_case)]
-    fn FPDFFormObj_GetObject(
+    unsafe fn FPDFFormObj_GetObject(
         &self,
         form_object: FPDF_PAGEOBJECT,
         index: c_ulong,
@@ -7117,6 +7516,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215"
@@ -7127,12 +7530,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `page_object` - handle to a page object to be removed from the form.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// Ownership of the removed `page_object` is transferred to the caller.
     /// Call [PdfiumLibraryBindings::FPDFPageObj_Destroy]` on the removed page_object to free it.
     #[allow(non_snake_case)]
-    fn FPDFFormObj_RemoveObject(
+    unsafe fn FPDFFormObj_RemoveObject(
         &self,
         form_object: FPDF_PAGEOBJECT,
         page_object: FPDF_PAGEOBJECT,
@@ -7148,7 +7551,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to a new text object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_CreateTextObj(
+    unsafe fn FPDFPageObj_CreateTextObj(
         &self,
         document: FPDF_DOCUMENT,
         font: FPDF_FONT,
@@ -7162,7 +7565,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns one of the known `FPDF_TEXT_RENDERMODE` enum values on success,
     /// `FPDF_TEXTRENDERMODE_UNKNOWN` on error.
     #[allow(non_snake_case)]
-    fn FPDFTextObj_GetTextRenderMode(&self, text: FPDF_PAGEOBJECT) -> FPDF_TEXT_RENDERMODE;
+    unsafe fn FPDFTextObj_GetTextRenderMode(&self, text: FPDF_PAGEOBJECT) -> FPDF_TEXT_RENDERMODE;
 
     /// Sets the text rendering mode of a text object.
     ///
@@ -7171,9 +7574,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `render_mode`  - the `FPDF_TEXT_RENDERMODE` enum value to be set (cannot set to
     ///                     `FPDF_TEXTRENDERMODE_UNKNOWN`).
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFTextObj_SetTextRenderMode(
+    unsafe fn FPDFTextObj_SetTextRenderMode(
         &self,
         text: FPDF_PAGEOBJECT,
         render_mode: FPDF_TEXT_RENDERMODE,
@@ -7194,7 +7597,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// UTF-16LE encoding. If `length` is less than the returned length, or `buffer` is
     /// `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFTextObj_GetText(
+    unsafe fn FPDFTextObj_GetText(
         &self,
         text_object: FPDF_PAGEOBJECT,
         text_page: FPDF_TEXTPAGE,
@@ -7218,12 +7621,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the bitmap or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFTextObj_GetRenderedBitmap(
+    unsafe fn FPDFTextObj_GetRenderedBitmap(
         &self,
         document: FPDF_DOCUMENT,
         page: FPDF_PAGE,
         text_object: FPDF_PAGEOBJECT,
-        scale: f32,
+        scale: c_float,
     ) -> FPDF_BITMAP;
 
     /// Gets the font of a text object.
@@ -7232,7 +7635,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the font object held by `text` which retains ownership.
     #[allow(non_snake_case)]
-    fn FPDFTextObj_GetFont(&self, text: FPDF_PAGEOBJECT) -> FPDF_FONT;
+    unsafe fn FPDFTextObj_GetFont(&self, text: FPDF_PAGEOBJECT) -> FPDF_FONT;
 
     /// Gets the font size of a text object.
     ///
@@ -7241,15 +7644,38 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `size` - pointer to the font size of the text object, measured in points
     ///             (about 1/72 inch).
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFTextObj_GetFontSize(&self, text: FPDF_PAGEOBJECT, size: *mut c_float) -> FPDF_BOOL;
+    unsafe fn FPDFTextObj_GetFontSize(
+        &self,
+        text: FPDF_PAGEOBJECT,
+        size: *mut c_float,
+    ) -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881"
+    ))]
+    /// Sets the font size of a text object.
+    ///
+    ///    `text` - handle to a text page object.
+    ///
+    ///    `size` - the new font size, measured in points (1/72 inch). Must be
+    ///             non-negative; zero is permitted to mirror
+    ///             `FPDFPageObj_NewTextObj()` with size 0.
+    ///
+    /// Returns `TRUE` on success. Returns `FALSE` when `text` is not a text page object,
+    /// or when `size` is negative.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFTextObj_SetFontSize(&self, text: FPDF_PAGEOBJECT, size: c_float) -> FPDF_BOOL;
 
     /// Closes a loaded PDF font.
     ///
     ///    `font`   - Handle to the loaded font.
     #[allow(non_snake_case)]
-    fn FPDFFont_Close(&self, font: FPDF_FONT);
+    unsafe fn FPDFFont_Close(&self, font: FPDF_FONT);
 
     /// Moves a path's current point.
     ///
@@ -7260,9 +7686,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `y`      - the vertical position of the new current point.
     ///
     /// Note that no line will be created between the previous current point and the
-    /// new one. Returns `true` on success.
+    /// new one. Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPath_MoveTo(&self, path: FPDF_PAGEOBJECT, x: c_float, y: c_float) -> FPDF_BOOL;
+    unsafe fn FPDFPath_MoveTo(&self, path: FPDF_PAGEOBJECT, x: c_float, y: c_float) -> FPDF_BOOL;
 
     /// Adds a line between the current point and a new point in the path.
     ///
@@ -7272,10 +7698,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `y`      - the vertical position of the new point.
     ///
-    /// The path's current point is changed to `(x, y)`. Returns `true` on success,
-    /// `false` otherwise.
+    /// The path's current point is changed to `(x, y)`. Returns `TRUE` on success,
+    /// `FALSE` otherwise.
     #[allow(non_snake_case)]
-    fn FPDFPath_LineTo(&self, path: FPDF_PAGEOBJECT, x: c_float, y: c_float) -> FPDF_BOOL;
+    unsafe fn FPDFPath_LineTo(&self, path: FPDF_PAGEOBJECT, x: c_float, y: c_float) -> FPDF_BOOL;
 
     /// Adds a cubic Bezier curve to the given path, starting at the current point.
     ///
@@ -7293,10 +7719,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `y3`     - the vertical position of the ending point of the Bezier curve.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFPath_BezierTo(
+    unsafe fn FPDFPath_BezierTo(
         &self,
         path: FPDF_PAGEOBJECT,
         x1: c_float,
@@ -7307,14 +7733,42 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         y3: c_float,
     ) -> FPDF_BOOL;
 
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets the two control points of a cubic Bezier segment in `path` at `index`.
+    ///
+    ///    `path`                 - handle to a path.
+    ///
+    ///    `index`                - the index of the endpoint of a cubic Bezier segment.
+    ///
+    ///    `first_control_point`  - the first control point.
+    ///
+    ///    `second_control_point` - the second control point.
+    ///
+    /// Returns `TRUE` on success. Returns `FALSE` when `path` is not a valid path,
+    /// `index` is out of bounds, the indexed segment is not the endpoint of a cubic Bezier
+    /// segment, or either output pointer is `NULL`. On failure, the output parameters
+    /// are not modified.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFPath_GetBezierControlPoints(
+        &self,
+        path: FPDF_PAGEOBJECT,
+        index: usize,
+        first_control_point: *mut FS_POINTF,
+        second_control_point: *mut FS_POINTF,
+    ) -> FPDF_BOOL;
+
     /// Closes the current subpath of a given path.
     ///
     ///    `path`   - the handle to the path object.
     ///
     /// This will add a line between the current point and the initial point of the subpath,
-    /// thus terminating the current subpath. Returns `true` on success.
+    /// thus terminating the current subpath. Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPath_Close(&self, path: FPDF_PAGEOBJECT) -> FPDF_BOOL;
+    unsafe fn FPDFPath_Close(&self, path: FPDF_PAGEOBJECT) -> FPDF_BOOL;
 
     /// Sets the drawing mode of a path.
     ///
@@ -7324,9 +7778,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `stroke`   - a boolean specifying if the path should be stroked or not.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPath_SetDrawMode(
+    unsafe fn FPDFPath_SetDrawMode(
         &self,
         path: FPDF_PAGEOBJECT,
         fillmode: c_int,
@@ -7341,9 +7795,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `stroke`   - a boolean specifying if the path is stroked or not.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPath_GetDrawMode(
+    unsafe fn FPDFPath_GetDrawMode(
         &self,
         path: FPDF_PAGEOBJECT,
         fillmode: *mut c_int,
@@ -7360,7 +7814,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to a new text object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_NewTextObj(
+    unsafe fn FPDFPageObj_NewTextObj(
         &self,
         document: FPDF_DOCUMENT,
         font: &str,
@@ -7373,12 +7827,16 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `text`         - the UTF-16LE encoded string containing the text to be added.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFText_SetText_str].
     #[allow(non_snake_case)]
-    fn FPDFText_SetText(&self, text_object: FPDF_PAGEOBJECT, text: FPDF_WIDESTRING) -> FPDF_BOOL;
+    unsafe fn FPDFText_SetText(
+        &self,
+        text_object: FPDF_PAGEOBJECT,
+        text: FPDF_WIDESTRING,
+    ) -> FPDF_BOOL;
 
     /// A [&str]-friendly helper function for [PdfiumLibraryBindings::FPDFText_SetText].
     ///
@@ -7388,10 +7846,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `text`         - the string containing the text to be added.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFText_SetText_str(&self, text_object: FPDF_PAGEOBJECT, text: &str) -> FPDF_BOOL {
+    unsafe fn FPDFText_SetText_str(&self, text_object: FPDF_PAGEOBJECT, text: &str) -> FPDF_BOOL {
         self.FPDFText_SetText(
             text_object,
             get_pdfium_utf16le_bytes_from_str(text).as_ptr() as FPDF_WIDESTRING,
@@ -7406,13 +7864,44 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `count`        - number of elements in |charcodes|.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFText_SetCharcodes(
+    unsafe fn FPDFText_SetCharcodes(
         &self,
         text_object: FPDF_PAGEOBJECT,
         charcodes: *const c_uint,
         count: size_t,
+    ) -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881"
+    ))]
+    /// Sets the character positions for a text object.
+    ///
+    ///    `text_object`  - handle to the text object.
+    ///
+    ///    `positions`    - pointer to an array of character positions to be set.
+    ///
+    ///    `count`        - number of elements in `positions`.
+    ///
+    /// The `positions` array specifies the position in points for each character
+    /// _except_ the first one. The first character has an implied position value of 0.
+    /// All positions are relative to the origin of the text object. The direction is
+    /// either horizontal or vertical, depending on the direction of text in `text_object`.
+    ///
+    /// For a text object with `N` characters, `count` must be `N - 1`. Therefore this
+    /// function fails when `N <= 1`.
+    ///
+    /// Returns `TRUE` on success, `FALSE` otherwise."]
+    #[allow(non_snake_case)]
+    unsafe fn FPDFText_SetPositions(
+        &self,
+        text_object: FPDF_PAGEOBJECT,
+        positions: *const c_float,
+        count: usize,
     ) -> FPDF_BOOL;
 
     /// Returns a font object loaded from a stream of data. The font is loaded into the
@@ -7432,7 +7921,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The loaded font can be closed using [PdfiumLibraryBindings::FPDFFont_Close].
     /// Returns `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFText_LoadFont(
+    unsafe fn FPDFText_LoadFont(
         &self,
         document: FPDF_DOCUMENT,
         data: *const c_uchar,
@@ -7452,10 +7941,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The loaded font can be closed using [PdfiumLibraryBindings::FPDFFont_Close].
     /// Returns `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFText_LoadStandardFont(&self, document: FPDF_DOCUMENT, font: &str) -> FPDF_FONT;
+    unsafe fn FPDFText_LoadStandardFont(&self, document: FPDF_DOCUMENT, font: &str) -> FPDF_FONT;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7492,7 +7985,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The loaded font can be closed using [PdfiumLibraryBindings::FPDFFont_Close].
     /// Returns `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFText_LoadCidType2Font(
+    unsafe fn FPDFText_LoadCidType2Font(
         &self,
         document: FPDF_DOCUMENT,
         font_data: *const u8,
@@ -7502,6 +7995,51 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         cid_to_gid_map_data_size: u32,
     ) -> FPDF_FONT;
 
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881"
+    ))]
+    /// Inserts `page_object` into `page`.
+    ///
+    ///    `page`        - handle to a page
+    ///
+    ///    `page_object` - handle to a page object. `FPDFPage_InsertObject()` takes
+    ///                    ownership. Ownership of `page_object` transfers to `page` on
+    ///                    success. `page_object` is freed on failure. Null `page_object`
+    ///                    causes a failure.
+    ///
+    /// Returns `TRUE` if successful, `FALSE` otherwise.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFPage_InsertObject(&self, page: FPDF_PAGE, page_obj: FPDF_PAGEOBJECT)
+        -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_7763",
+        feature = "pdfium_7543",
+        feature = "pdfium_7350",
+        feature = "pdfium_7215",
+        feature = "pdfium_7123",
+        feature = "pdfium_6996",
+        feature = "pdfium_6721",
+        feature = "pdfium_6666",
+        feature = "pdfium_6611",
+        feature = "pdfium_6569",
+        feature = "pdfium_6555",
+        feature = "pdfium_6490",
+        feature = "pdfium_6406",
+        feature = "pdfium_6337",
+        feature = "pdfium_6295",
+        feature = "pdfium_6259",
+        feature = "pdfium_6164",
+        feature = "pdfium_6124",
+        feature = "pdfium_6110",
+        feature = "pdfium_6084",
+        feature = "pdfium_6043",
+        feature = "pdfium_6015",
+        feature = "pdfium_5961",
+    ))]
     /// Inserts `page_object` into `page`.
     ///
     ///    `page`        - handle to a page
@@ -7509,9 +8047,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `page_object` - handle to a page object. The `page_object` will be
     ///                    automatically freed.
     #[allow(non_snake_case)]
-    fn FPDFPage_InsertObject(&self, page: FPDF_PAGE, page_obj: FPDF_PAGEOBJECT);
+    unsafe fn FPDFPage_InsertObject(&self, page: FPDF_PAGE, page_obj: FPDF_PAGEOBJECT);
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543",
+        feature = "pdfium_7350"
+    ))]
     /// Inserts `page_object` into `page` at the specified `index`.
     ///
     ///    `page`        - handle to a page
@@ -7528,9 +8074,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                    end. If index is greater than the object count, the function
     ///                    will fail and return false.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPage_InsertObjectAtIndex(
+    unsafe fn FPDFPage_InsertObjectAtIndex(
         &self,
         page: FPDF_PAGE,
         page_object: FPDF_PAGEOBJECT,
@@ -7548,7 +8094,8 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// a `page_object` of type `FPDF_PAGEOBJ_TEXT`, all `FPDF_TEXTPAGE` handles for `page`
     /// are no longer valid.
     #[allow(non_snake_case)]
-    fn FPDFPage_RemoveObject(&self, page: FPDF_PAGE, page_obj: FPDF_PAGEOBJECT) -> FPDF_BOOL;
+    unsafe fn FPDFPage_RemoveObject(&self, page: FPDF_PAGE, page_obj: FPDF_PAGEOBJECT)
+        -> FPDF_BOOL;
 
     /// Gets the number of page objects inside `page`.
     ///
@@ -7556,7 +8103,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of objects in `page`.
     #[allow(non_snake_case)]
-    fn FPDFPage_CountObjects(&self, page: FPDF_PAGE) -> c_int;
+    unsafe fn FPDFPage_CountObjects(&self, page: FPDF_PAGE) -> c_int;
 
     /// Gets the object in `page` at `index`.
     ///
@@ -7566,7 +8113,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the handle to the page object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPage_GetObject(&self, page: FPDF_PAGE, index: c_int) -> FPDF_PAGEOBJECT;
+    unsafe fn FPDFPage_GetObject(&self, page: FPDF_PAGE, index: c_int) -> FPDF_PAGEOBJECT;
 
     /// Destroys `page_object` by releasing its resources. `page_object` must have
     /// been created by [PdfiumLibraryBindings::FPDFPageObj_CreateNewPath],
@@ -7579,15 +8126,15 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_object` - handle to a page object.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_Destroy(&self, page_obj: FPDF_PAGEOBJECT);
+    unsafe fn FPDFPageObj_Destroy(&self, page_obj: FPDF_PAGEOBJECT);
 
     /// Checks if `page` contains transparency.
     ///
     ///    `page` - handle to a page.
     ///
-    /// Returns `true` if `page` contains transparency.
+    /// Returns `TRUE` if `page` contains transparency.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_HasTransparency(&self, page_object: FPDF_PAGEOBJECT) -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_HasTransparency(&self, page_object: FPDF_PAGEOBJECT) -> FPDF_BOOL;
 
     /// Gets the type of `page_object`.
     ///
@@ -7595,10 +8142,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns one of the `FPDF_PAGEOBJ_*` values on success, or `FPDF_PAGEOBJ_UNKNOWN` on error.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetType(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPageObj_GetType(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7609,17 +8160,17 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `page_object` - handle to a page object.
     ///
-    ///    `active`      - pointer to variable that will receive `true` if the page object
+    ///    `active`      - pointer to variable that will receive `TRUE` if the page object
     ///                    is active. This is a required parameter. Not filled if this
-    ///                    function returns `false`.
+    ///                    function returns `FALSE`.
     ///
-    /// For page objects where `active` is filled with `false`, the `page_object` is
+    /// For page objects where `active` is filled with `FALSE`, the `page_object` is
     /// treated as if it wasn't in the document even though it is still held
     /// internally.
     ///
-    /// Returns `true` if the operation succeeded, `false` if it failed.
+    /// Returns `TRUE` if the operation succeeded, `FALSE` if it failed.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetIsActive(
+    unsafe fn FPDFPageObj_GetIsActive(
         &self,
         page_object: FPDF_PAGEOBJECT,
         active: *mut FPDF_BOOL,
@@ -7627,6 +8178,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7639,7 +8194,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `active`      - a boolean specifying if the object is active.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// Page objects all start in the active state by default, and remain in that
     /// state unless this function is called.
@@ -7647,8 +8202,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// When `active` is false, this makes the `page_object` be treated as if it
     /// wasn't in the document even though it is still held internally.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetIsActive(&self, page_object: FPDF_PAGEOBJECT, active: FPDF_BOOL)
-        -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_SetIsActive(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        active: FPDF_BOOL,
+    ) -> FPDF_BOOL;
 
     /// Transforms `page_object` by the given matrix.
     ///
@@ -7675,7 +8233,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// and can be used to scale, rotate, shear and translate the `page_object`.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
-    fn FPDFPageObj_Transform(
+    unsafe fn FPDFPageObj_Transform(
         &self,
         page_object: FPDF_PAGEOBJECT,
         a: c_double,
@@ -7688,6 +8246,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7703,14 +8265,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///   `matrix`      - the transform matrix.
     ///
-    /// Returns `true on success.
+    /// Returns `TRUE` on success.
     ///
     /// This can be used to scale, rotate, shear and translate the `page_object`.
     /// It is an improved version of [PdfiumLibraryBindings::FPDFPageObj_Transform]
     /// that does not do unnecessary double to float conversions, and only uses 1 parameter
     /// for the matrix. It also returns whether the operation succeeded or not.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_TransformF(
+    unsafe fn FPDFPageObj_TransformF(
         &self,
         page_object: FPDF_PAGEOBJECT,
         matrix: *const FS_MATRIX,
@@ -7733,9 +8295,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// For page objects inside form objects, the matrix values are relative to the form
     /// that contains it.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetMatrix(
+    unsafe fn FPDFPageObj_GetMatrix(
         &self,
         page_object: FPDF_PAGEOBJECT,
         matrix: *mut FS_MATRIX,
@@ -7755,9 +8317,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// and can be used to scale, rotate, shear and translate the page object.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetMatrix(&self, path: FPDF_PAGEOBJECT, matrix: *const FS_MATRIX) -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_SetMatrix(
+        &self,
+        path: FPDF_PAGEOBJECT,
+        matrix: *const FS_MATRIX,
+    ) -> FPDF_BOOL;
 
     /// Creates a new image object.
     ///
@@ -7765,10 +8331,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to a new image object.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_NewImageObj(&self, document: FPDF_DOCUMENT) -> FPDF_PAGEOBJECT;
+    unsafe fn FPDFPageObj_NewImageObj(&self, document: FPDF_DOCUMENT) -> FPDF_PAGEOBJECT;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7784,7 +8354,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the page object's marked content ID, or -1 on error.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetMarkedContentID(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPageObj_GetMarkedContentID(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Gets the number of content marks in `page_object`.
     ///
@@ -7792,7 +8362,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of content marks in `page_object`, or -1 in case of failure.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_CountMarks(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPageObj_CountMarks(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Gets content mark in `page_object` at `index`.
     ///
@@ -7805,7 +8375,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// invalid if the page object is destroyed, either directly or indirectly by
     /// unloading the page.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetMark(
+    unsafe fn FPDFPageObj_GetMark(
         &self,
         page_object: FPDF_PAGEOBJECT,
         index: c_ulong,
@@ -7822,7 +8392,35 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// invalid if the page object is destroyed, either directly or indirectly by
     /// unloading the page.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_AddMark(&self, page_object: FPDF_PAGEOBJECT, name: &str) -> FPDF_PAGEOBJECTMARK;
+    unsafe fn FPDFPageObj_AddMark(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        name: &str,
+    ) -> FPDF_PAGEOBJECTMARK;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881"
+    ))]
+    /// Adds an existing content mark to a `page_object`. If consecutive page objects
+    /// have the same `mark`, the generated PDF will contain a single mark that spans
+    /// all of them. If the page objects are not consecutive, multiple copies of the
+    /// `mark` are inserted into the PDF.
+    ///
+    ///    `page_object` - handle to a page object.
+    ///    `mark`        - handle to a mark object.
+    ///
+    /// Returns `true` on success, `false` otherwise. The handles are all owned by
+    /// the library. The `page_object` and `mark` params must be associated with the
+    /// same document.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFPageObj_AddExistingMark(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        mark: FPDF_PAGEOBJECTMARK,
+    ) -> FPDF_BOOL;
 
     /// Removes a content `mark` from a `page_object`. The mark handle will be invalid
     /// after the removal.
@@ -7831,9 +8429,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `mark`        - handle to a content mark in that object to remove.
     ///
-    /// Returns `true` if the operation succeeded, `false` if it failed.
+    /// Returns `TRUE` if the operation succeeded, `false` if it failed.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_RemoveMark(
+    unsafe fn FPDFPageObj_RemoveMark(
         &self,
         page_object: FPDF_PAGEOBJECT,
         mark: FPDF_PAGEOBJECTMARK,
@@ -7841,6 +8439,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7862,9 +8464,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                   in bytes to contain the name. This is a required parameter.
     ///                   Not filled if `false` is returned.
     ///
-    /// Returns `true` if the operation succeeded, `false` if it failed.
+    /// Returns `TRUE` if the operation succeeded, `false` if it failed.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetName(
+    unsafe fn FPDFPageObjMark_GetName(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         buffer: *mut FPDF_WCHAR,
@@ -7904,9 +8506,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_buflen` - pointer to variable that will receive the minimum buffer size
     ///                   to contain the name. Not filled if `false` is returned.
     ///
-    /// Returns `true` if the operation succeeded, `false` if it failed.
+    /// Returns `TRUE` if the operation succeeded, `false` if it failed.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetName(
+    unsafe fn FPDFPageObjMark_GetName(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         buffer: *mut c_void,
@@ -7920,10 +8522,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of key/value pair parameters `mark`, or `-1` in case of failure.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_CountParams(&self, mark: FPDF_PAGEOBJECTMARK) -> c_int;
+    unsafe fn FPDFPageObjMark_CountParams(&self, mark: FPDF_PAGEOBJECTMARK) -> c_int;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -7946,9 +8552,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                   in bytes to contain the name. This is a required parameter.
     ///                   Not filled if `false` is returned.
     ///
-    /// Returns `true` if the operation was successful.
+    /// Returns `TRUE` if the operation was successful.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamKey(
+    unsafe fn FPDFPageObjMark_GetParamKey(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         index: c_ulong,
@@ -7991,9 +8597,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_buflen` - pointer to variable that will receive the minimum buffer size
     ///                   to contain the key. Not filled if `false` is returned.
     ///
-    /// Returns `true` if the operation was successful.
+    /// Returns `TRUE` if the operation was successful.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamKey(
+    unsafe fn FPDFPageObjMark_GetParamKey(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         index: c_ulong,
@@ -8010,7 +8616,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the type of the value, or `FPDF_OBJECT_UNKNOWN` in case of failure.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamValueType(
+    unsafe fn FPDFPageObjMark_GetParamValueType(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
@@ -8027,16 +8633,23 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_value` - pointer to variable that will receive the value. Not filled if
     ///                  `false` is returned.
     ///
-    /// Returns `true` if the key maps to a number value.
+    /// Returns `TRUE` if the key maps to a number value.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamIntValue(
+    unsafe fn FPDFPageObjMark_GetParamIntValue(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
         out_value: *mut c_int,
     ) -> FPDF_BOOL;
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7543"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543"
+    ))]
     /// Gets the value of a number property in a content mark by key as float.
     /// [PdfiumLibraryBindings::FPDFPageObjMark_GetParamValueType] should have returned
     /// `FPDF_OBJECT_NUMBER` for this property.
@@ -8048,17 +8661,21 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_value` - pointer to variable that will receive the value. Not filled if
     ///                  `false` is returned.
     ///
-    /// Returns `true` if the key maps to a number value.
+    /// Returns `TRUE` if the key maps to a number value.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamFloatValue(
+    unsafe fn FPDFPageObjMark_GetParamFloatValue(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
-        out_value: *mut f32,
+        out_value: *mut c_float,
     ) -> FPDF_BOOL;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -8081,9 +8698,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                   in bytes to contain the name. This is a required parameter.
     ///                   Not filled if `false` is returned.
     ///
-    /// Returns `true` if the key maps to a string/blob value.
+    /// Returns `TRUE` if the key maps to a string/blob value.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamStringValue(
+    unsafe fn FPDFPageObjMark_GetParamStringValue(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
@@ -8126,9 +8743,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_buflen` - pointer to variable that will receive the minimum buffer size
     ///                   to contain the value. Not filled if `false` is returned.
     ///
-    /// Returns `true` if the key maps to a string/blob value.
+    /// Returns `TRUE` if the key maps to a string/blob value.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamStringValue(
+    unsafe fn FPDFPageObjMark_GetParamStringValue(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
@@ -8139,6 +8756,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -8161,9 +8782,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                   in bytes to contain the name. This is a required parameter.
     ///                   Not filled if `false` is returned.
     ///
-    /// Returns `true` if the key maps to a string/blob value.
+    /// Returns `TRUE` if the key maps to a string/blob value.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamBlobValue(
+    unsafe fn FPDFPageObjMark_GetParamBlobValue(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
@@ -8206,9 +8827,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_buflen` - pointer to variable that will receive the minimum buffer size
     ///                   to contain the value. Not filled if `false` is returned.
     ///
-    /// Returns `true` if the key maps to a string/blob value.
+    /// Returns `TRUE` if the key maps to a string/blob value.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_GetParamBlobValue(
+    unsafe fn FPDFPageObjMark_GetParamBlobValue(
         &self,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
@@ -8231,9 +8852,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value`       - int value to set.
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_SetIntParam(
+    unsafe fn FPDFPageObjMark_SetIntParam(
         &self,
         document: FPDF_DOCUMENT,
         page_object: FPDF_PAGEOBJECT,
@@ -8242,7 +8863,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         value: c_int,
     ) -> FPDF_BOOL;
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7543"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543"
+    ))]
     /// Sets the value of a float property in a content mark by key. If a parameter
     /// with key `key` exists, its value is set to `value`. Otherwise, it is added as
     /// a new parameter.
@@ -8257,15 +8885,15 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value`       - float value to set.
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_SetFloatParam(
+    unsafe fn FPDFPageObjMark_SetFloatParam(
         &self,
         document: FPDF_DOCUMENT,
         page_object: FPDF_PAGEOBJECT,
         mark: FPDF_PAGEOBJECTMARK,
         key: &str,
-        value: f32,
+        value: c_float,
     ) -> FPDF_BOOL;
 
     /// Sets the value of a string property in a content mark by key. If a parameter
@@ -8282,9 +8910,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value`       - string value to set.
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_SetStringParam(
+    unsafe fn FPDFPageObjMark_SetStringParam(
         &self,
         document: FPDF_DOCUMENT,
         page_object: FPDF_PAGEOBJECT,
@@ -8295,6 +8923,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -8317,9 +8949,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value_len`   - size in bytes of `value`.
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_SetBlobParam(
+    unsafe fn FPDFPageObjMark_SetBlobParam(
         &self,
         document: FPDF_DOCUMENT,
         page_object: FPDF_PAGEOBJECT,
@@ -8364,9 +8996,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value_len`   - size in bytes of `value`.
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_SetBlobParam(
+    unsafe fn FPDFPageObjMark_SetBlobParam(
         &self,
         document: FPDF_DOCUMENT,
         page_object: FPDF_PAGEOBJECT,
@@ -8384,9 +9016,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `key`         - string key of the property.
     ///
-    /// Returns `true` if the operation succeeded.
+    /// Returns `TRUE` if the operation succeeded.
     #[allow(non_snake_case)]
-    fn FPDFPageObjMark_RemoveParam(
+    unsafe fn FPDFPageObjMark_RemoveParam(
         &self,
         page_object: FPDF_PAGEOBJECT,
         mark: FPDF_PAGEOBJECTMARK,
@@ -8403,7 +9035,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `file_access`  - file access handler which specifies the JPEG image file.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// The image object might already have an associated image, which is shared and
     /// cached by the loaded pages. In that case, we need to clear the cached image
@@ -8411,7 +9043,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// to clear the image cache. If the image is not previously shared, or `NULL` is a
     /// valid `pages` value.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_LoadJpegFile(
+    unsafe fn FPDFImageObj_LoadJpegFile(
         &self,
         pages: *mut FPDF_PAGE,
         count: c_int,
@@ -8429,7 +9061,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `file_access`  - file access handler which specifies the JPEG image file.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// The image object might already have an associated image, which is shared and
     /// cached by the loaded pages. In that case, we need to clear the cached image
@@ -8439,7 +9071,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// content is copied to the file. This allows `file_access` and its associated
     /// data to be deleted after this function returns.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_LoadJpegFileInline(
+    unsafe fn FPDFImageObj_LoadJpegFileInline(
         &self,
         pages: *mut FPDF_PAGE,
         count: c_int,
@@ -8471,13 +9103,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// and can be used to scale, rotate, shear and translate the `image_object`.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
     #[allow(clippy::too_many_arguments)]
     #[deprecated(
         note = "Prefer FPDFPageObj_SetMatrix() over FPDFImageObj_SetMatrix(). FPDFImageObj_SetMatrix() is deprecated and will likely be removed in a future version of Pdfium."
     )]
-    fn FPDFImageObj_SetMatrix(
+    unsafe fn FPDFImageObj_SetMatrix(
         &self,
         image_object: FPDF_PAGEOBJECT,
         a: c_double,
@@ -8498,9 +9130,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `bitmap`       - handle of the bitmap.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_SetBitmap(
+    unsafe fn FPDFImageObj_SetBitmap(
         &self,
         pages: *mut FPDF_PAGE,
         count: c_int,
@@ -8518,7 +9150,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the bitmap.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetBitmap(&self, image_object: FPDF_PAGEOBJECT) -> FPDF_BITMAP;
+    unsafe fn FPDFImageObj_GetBitmap(&self, image_object: FPDF_PAGEOBJECT) -> FPDF_BITMAP;
 
     /// Gets a bitmap rasterization of `image_object` that takes the image mask and
     /// image matrix into account. To render correctly, the caller must provide the
@@ -8536,7 +9168,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the bitmap or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetRenderedBitmap(
+    unsafe fn FPDFImageObj_GetRenderedBitmap(
         &self,
         document: FPDF_DOCUMENT,
         page: FPDF_PAGE,
@@ -8555,7 +9187,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the decoded image data.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetImageDataDecoded(
+    unsafe fn FPDFImageObj_GetImageDataDecoded(
         &self,
         image_object: FPDF_PAGEOBJECT,
         buffer: *mut c_void,
@@ -8574,7 +9206,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the raw image data.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetImageDataRaw(
+    unsafe fn FPDFImageObj_GetImageDataRaw(
         &self,
         image_object: FPDF_PAGEOBJECT,
         buffer: *mut c_void,
@@ -8587,7 +9219,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of `image_object`'s filters.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetImageFilterCount(&self, image_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFImageObj_GetImageFilterCount(&self, image_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Gets the filter at `index` of `image_object`'s list of filters. Note that the
     /// filters need to be applied in order, i.e. the first filter should be applied
@@ -8604,7 +9236,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the filter string.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetImageFilter(
+    unsafe fn FPDFImageObj_GetImageFilter(
         &self,
         image_object: FPDF_PAGEOBJECT,
         index: c_int,
@@ -8624,9 +9256,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `metadata`     - receives the image metadata; must not be `NULL`.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetImageMetadata(
+    unsafe fn FPDFImageObj_GetImageMetadata(
         &self,
         image_object: FPDF_PAGEOBJECT,
         page: FPDF_PAGE,
@@ -8641,9 +9273,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `height`       - receives the image height in pixels; must not be `NULL`.
     ///
-    /// Returns `true` if successful.
+    /// Returns `TRUE` if successful.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetImagePixelSize(
+    unsafe fn FPDFImageObj_GetImagePixelSize(
         &self,
         image_object: FPDF_PAGEOBJECT,
         width: *mut c_uint,
@@ -8652,6 +9284,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -8680,10 +9316,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///   `out_buflen`   - Pointer to receive the ICC profile data size in bytes; must
     ///                    not be `NULL`. Will be set if this function returns `true`.
     ///
-    /// Returns `true` if `out_buflen` is not `NULL` and an ICC profile exists for the
+    /// Returns `TRUE` if `out_buflen` is not `NULL` and an ICC profile exists for the
     /// given `image_object`.
     #[allow(non_snake_case)]
-    fn FPDFImageObj_GetIccProfileDataDecoded(
+    unsafe fn FPDFImageObj_GetIccProfileDataDecoded(
         &self,
         image_object: FPDF_PAGEOBJECT,
         page: FPDF_PAGE,
@@ -8700,7 +9336,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to a new path object.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_CreateNewPath(&self, x: c_float, y: c_float) -> FPDF_PAGEOBJECT;
+    unsafe fn FPDFPageObj_CreateNewPath(&self, x: c_float, y: c_float) -> FPDF_PAGEOBJECT;
 
     /// Creates a closed path consisting of a rectangle.
     ///
@@ -8714,7 +9350,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the new path object.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_CreateNewRect(
+    unsafe fn FPDFPageObj_CreateNewRect(
         &self,
         x: c_float,
         y: c_float,
@@ -8734,9 +9370,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `top`          - pointer where the top coordinate will be stored.
     ///
-    /// On success, returns `true` and fills in the four coordinates.
+    /// On success, returns `TRUE` and fills in the four coordinates.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetBounds(
+    unsafe fn FPDFPageObj_GetBounds(
         &self,
         page_object: FPDF_PAGEOBJECT,
         left: *mut c_float,
@@ -8760,7 +9396,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Currently only works the following `page_object` types: `FPDF_PAGEOBJ_TEXT` and `FPDF_PAGEOBJ_IMAGE`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetRotatedBounds(
+    unsafe fn FPDFPageObj_GetRotatedBounds(
         &self,
         page_object: FPDF_PAGEOBJECT,
         quad_points: *mut FS_QUADPOINTSF,
@@ -8776,7 +9412,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// `Difference`, `Exclusion`, `HardLight`, `Hue`, `Lighten`, `Luminosity`, `Multiply`,
     /// `Normal`, `Overlay`, `Saturation`, `Screen`, `SoftLight`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetBlendMode(&self, page_object: FPDF_PAGEOBJECT, blend_mode: &str);
+    unsafe fn FPDFPageObj_SetBlendMode(&self, page_object: FPDF_PAGEOBJECT, blend_mode: &str);
 
     /// Sets the stroke RGBA of a page object. Range of values: `0` - `255`.
     ///
@@ -8790,9 +9426,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `A`            - the stroke alpha for the object.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetStrokeColor(
+    unsafe fn FPDFPageObj_SetStrokeColor(
         &self,
         page_object: FPDF_PAGEOBJECT,
         R: c_uint,
@@ -8813,9 +9449,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `A`            - the stroke alpha of the object.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetStrokeColor(
+    unsafe fn FPDFPageObj_GetStrokeColor(
         &self,
         page_object: FPDF_PAGEOBJECT,
         R: *mut c_uint,
@@ -8830,10 +9466,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `width`  - the width of the stroke.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetStrokeWidth(&self, page_object: FPDF_PAGEOBJECT, width: c_float)
-        -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_SetStrokeWidth(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        width: c_float,
+    ) -> FPDF_BOOL;
 
     /// Gets the stroke width of a page object.
     ///
@@ -8841,9 +9480,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `width`  - the width of the stroke.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetStrokeWidth(
+    unsafe fn FPDFPageObj_GetStrokeWidth(
         &self,
         page_object: FPDF_PAGEOBJECT,
         width: *mut c_float,
@@ -8858,7 +9497,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Line join can be one of following: `FPDF_LINEJOIN_MITER`, `FPDF_LINEJOIN_ROUND`,
     /// `FPDF_LINEJOIN_BEVEL`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetLineJoin(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPageObj_GetLineJoin(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Sets the line join of `page_object`.
     ///
@@ -8869,7 +9508,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Line join can be one of following: `FPDF_LINEJOIN_MITER`, `FPDF_LINEJOIN_ROUND`,
     /// `FPDF_LINEJOIN_BEVEL`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetLineJoin(&self, page_object: FPDF_PAGEOBJECT, line_join: c_int) -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_SetLineJoin(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        line_join: c_int,
+    ) -> FPDF_BOOL;
 
     /// Gets the line cap of `page_object`.
     ///
@@ -8880,7 +9523,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Line cap can be one of following: `FPDF_LINECAP_BUTT`, `FPDF_LINECAP_ROUND`,
     /// `FPDF_LINECAP_PROJECTING_SQUARE`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetLineCap(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPageObj_GetLineCap(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Sets the line cap of `page_object`.
     ///
@@ -8891,7 +9534,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Line cap can be one of following: `FPDF_LINECAP_BUTT`, `FPDF_LINECAP_ROUND`,
     /// `FPDF_LINECAP_PROJECTING_SQUARE`.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetLineCap(&self, page_object: FPDF_PAGEOBJECT, line_cap: c_int) -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_SetLineCap(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        line_cap: c_int,
+    ) -> FPDF_BOOL;
 
     /// Sets the fill RGBA of a page object. Range of values: `0` - `255`.
     ///
@@ -8905,9 +9552,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `A`            - the fill alpha for the object.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetFillColor(
+    unsafe fn FPDFPageObj_SetFillColor(
         &self,
         page_object: FPDF_PAGEOBJECT,
         R: c_uint,
@@ -8928,9 +9575,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `A`            - the fill alpha of the object.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetFillColor(
+    unsafe fn FPDFPageObj_GetFillColor(
         &self,
         page_object: FPDF_PAGEOBJECT,
         R: *mut c_uint,
@@ -8945,9 +9592,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `phase`       - pointer where the dashing phase will be stored.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetDashPhase(
+    unsafe fn FPDFPageObj_GetDashPhase(
         &self,
         page_object: FPDF_PAGEOBJECT,
         phase: *mut c_float,
@@ -8959,9 +9606,13 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `phase`       - line dash phase.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetDashPhase(&self, page_object: FPDF_PAGEOBJECT, phase: c_float) -> FPDF_BOOL;
+    unsafe fn FPDFPageObj_SetDashPhase(
+        &self,
+        page_object: FPDF_PAGEOBJECT,
+        phase: c_float,
+    ) -> FPDF_BOOL;
 
     /// Gets the line dash array of `page_object`.
     ///
@@ -8969,7 +9620,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the line dash array size, or `-1` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetDashCount(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPageObj_GetDashCount(&self, page_object: FPDF_PAGEOBJECT) -> c_int;
 
     /// Gets the line dash array of `page_object`.
     ///
@@ -8979,9 +9630,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `dash_count`  - number of elements in `dash_array`.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_GetDashArray(
+    unsafe fn FPDFPageObj_GetDashArray(
         &self,
         page_object: FPDF_PAGEOBJECT,
         dash_array: *mut c_float,
@@ -8998,15 +9649,59 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `phase`       - the line dash phase.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFPageObj_SetDashArray(
+    unsafe fn FPDFPageObj_SetDashArray(
         &self,
         page_object: FPDF_PAGEOBJECT,
         dash_array: *const c_float,
         dash_count: size_t,
         phase: c_float,
     ) -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets a bitmap rasterization of the stroke pattern of `page_object`.
+    /// To render correctly, the caller must provide the `document` associated with `page_object`.
+    /// The returned bitmap will be owned by the caller, and [PdfiumLibraryBindings::FPDFBitmap_Destroy]
+    /// must be called on the returned bitmap when it is no longer needed.
+    ///
+    ///    `document`    - handle to the document containing `page_object`.
+    ///
+    ///    `page_object` - handle to a page object.
+    ///
+    /// Returns the bitmap, or `NULL` if the stroke is not a tiling pattern or on failure.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFPageObj_GetRenderedStrokePattern(
+        &self,
+        document: FPDF_DOCUMENT,
+        page_object: FPDF_PAGEOBJECT,
+    ) -> FPDF_BITMAP;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets a bitmap rasterization of the fill pattern of `page_object`.
+    /// To render correctly, the caller must provide the `document` associated with `page_object`.
+    /// The returned bitmap will be owned by the caller, and [PdfiumLibraryBindings::FPDFBitmap_Destroy]
+    /// must be called on the returned bitmap when it is no longer needed.
+    ///
+    ///    `document`    - handle to the document containing `page_object`.
+    ///
+    ///    `page_object` - handle to a page object.
+    ///
+    /// Returns the bitmap, or `NULL` if the fill is not a tiling pattern or on failure.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFPageObj_GetRenderedFillPattern(
+        &self,
+        document: FPDF_DOCUMENT,
+        page_object: FPDF_PAGEOBJECT,
+    ) -> FPDF_BITMAP;
 
     /// Gets the number of segments inside `path`.
     ///
@@ -9017,7 +9712,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of objects in `path`, or `-1` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPath_CountSegments(&self, path: FPDF_PAGEOBJECT) -> c_int;
+    unsafe fn FPDFPath_CountSegments(&self, path: FPDF_PAGEOBJECT) -> c_int;
 
     /// Gets segment in `path` at `index`.
     ///
@@ -9027,7 +9722,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the handle to the segment, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFPath_GetPathSegment(&self, path: FPDF_PAGEOBJECT, index: c_int) -> FPDF_PATHSEGMENT;
+    unsafe fn FPDFPath_GetPathSegment(
+        &self,
+        path: FPDF_PAGEOBJECT,
+        index: c_int,
+    ) -> FPDF_PATHSEGMENT;
 
     /// Gets coordinates of `segment`.
     ///
@@ -9039,7 +9738,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `true` on success, otherwise `x` and `y` is not set.
     #[allow(non_snake_case)]
-    fn FPDFPathSegment_GetPoint(
+    unsafe fn FPDFPathSegment_GetPoint(
         &self,
         segment: FPDF_PATHSEGMENT,
         x: *mut c_float,
@@ -9053,7 +9752,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns one of the `FPDF_SEGMENT_*` values on success, or `FPDF_SEGMENT_UNKNOWN`
     /// on error.
     #[allow(non_snake_case)]
-    fn FPDFPathSegment_GetType(&self, segment: FPDF_PATHSEGMENT) -> c_int;
+    unsafe fn FPDFPathSegment_GetType(&self, segment: FPDF_PATHSEGMENT) -> c_int;
 
     /// Indicates whether or not the `segment` closes the current subpath of a given path.
     ///
@@ -9061,10 +9760,14 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns close flag for non-`NULL` segment.
     #[allow(non_snake_case)]
-    fn FPDFPathSegment_GetClose(&self, segment: FPDF_PATHSEGMENT) -> FPDF_BOOL;
+    unsafe fn FPDFPathSegment_GetClose(&self, segment: FPDF_PATHSEGMENT) -> FPDF_BOOL;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -9089,7 +9792,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If `length` is less than the returned length, or `buffer` is `NULL`, `buffer`
     /// will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetBaseFontName(
+    unsafe fn FPDFFont_GetBaseFontName(
         &self,
         font: FPDF_FONT,
         buffer: *mut c_char,
@@ -9098,6 +9801,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -9121,7 +9828,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If `length` is less than the returned length, or `buffer` is `NULL`, `buffer`
     /// will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetFamilyName(
+    unsafe fn FPDFFont_GetFamilyName(
         &self,
         font: FPDF_FONT,
         buffer: *mut c_char,
@@ -9144,7 +9851,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If `length` is less than the returned length, or `buffer` is `NULL`, `buffer`
     /// will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetFamilyName(
+    unsafe fn FPDFFont_GetFamilyName(
         &self,
         font: FPDF_FONT,
         buffer: *mut c_char,
@@ -9182,7 +9889,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If `length` is less than the returned length, or `buffer` is `NULL`, `buffer`
     /// will not be modified.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetFontName(
+    unsafe fn FPDFFont_GetFontName(
         &self,
         font: FPDF_FONT,
         buffer: *mut c_char,
@@ -9201,8 +9908,8 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///                   to contain the font data. Not filled if the return value is
     ///                   `false`. (Required)
     ///
-    /// Returns `true` on success. In which case, `out_buflen` will be filled, and
-    /// `buffer` will be filled if it is large enough. Returns `false` if any of the
+    /// Returns `TRUE` on success. In which case, `out_buflen` will be filled, and
+    /// `buffer` will be filled if it is large enough. Returns `FALSE` if any of the
     /// required parameters are `NULL`.
     ///
     /// The decoded data is the uncompressed font data. i.e. the raw font data after
@@ -9211,7 +9918,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// If the font is not embedded, then this API will instead return the data for
     /// the substitution font it is using.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetFontData(
+    unsafe fn FPDFFont_GetFontData(
         &self,
         font: FPDF_FONT,
         buffer: *mut u8,
@@ -9225,7 +9932,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns 1 if the font is embedded, 0 if it not, or -1 on failure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetIsEmbedded(&self, font: FPDF_FONT) -> c_int;
+    unsafe fn FPDFFont_GetIsEmbedded(&self, font: FPDF_FONT) -> c_int;
 
     /// Gets the descriptor flags of a font.
     ///
@@ -9234,7 +9941,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the bit flags specifying various characteristics of the font as
     /// defined in ISO 32000-1:2008, table 123, or -1 on failure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetFlags(&self, font: FPDF_FONT) -> c_int;
+    unsafe fn FPDFFont_GetFlags(&self, font: FPDF_FONT) -> c_int;
 
     /// Gets the font weight of a font.
     ///
@@ -9242,7 +9949,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the font weight, or -1 on failure. Typical values include 400 (normal) and 700 (bold).
     #[allow(non_snake_case)]
-    fn FPDFFont_GetWeight(&self, font: FPDF_FONT) -> c_int;
+    unsafe fn FPDFFont_GetWeight(&self, font: FPDF_FONT) -> c_int;
 
     /// Gets the italic angle of a font.
     ///
@@ -9253,9 +9960,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// The italic angle of a `font` is defined as degrees counterclockwise
     /// from vertical. For a font that slopes to the right, this will be negative.
     ///
-    /// Returns `true` on success; `angle` unmodified on failure.
+    /// Returns `TRUE` on success; `angle` unmodified on failure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetItalicAngle(&self, font: FPDF_FONT, angle: *mut c_int) -> FPDF_BOOL;
+    unsafe fn FPDFFont_GetItalicAngle(&self, font: FPDF_FONT, angle: *mut c_int) -> FPDF_BOOL;
 
     /// Gets ascent distance of a font.
     ///
@@ -9268,9 +9975,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Ascent is the maximum distance in points above the baseline reached by the
     /// glyphs of the `font`. One point is 1/72 inch (around 0.3528 mm).
     ///
-    /// Returns `true` on success; `ascent` unmodified on failure.
+    /// Returns `TRUE` on success; `ascent` unmodified on failure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetAscent(
+    unsafe fn FPDFFont_GetAscent(
         &self,
         font: FPDF_FONT,
         font_size: c_float,
@@ -9288,9 +9995,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Descent is the maximum distance in points below the baseline reached by the
     /// glyphs of the `font`. One point is 1/72 inch (around 0.3528 mm).
     ///
-    /// Returns `true` on success; `descent` unmodified on failure.
+    /// Returns `TRUE` on success; `descent` unmodified on failure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetDescent(
+    unsafe fn FPDFFont_GetDescent(
         &self,
         font: FPDF_FONT,
         font_size: c_float,
@@ -9310,9 +10017,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Glyph width is the distance from the end of the prior glyph to the next
     /// glyph. This will be the vertical distance for vertical writing.
     ///
-    /// Returns `true` on success; `width` unmodified on failure.
+    /// Returns `TRUE` on success; `width` unmodified on failure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetGlyphWidth(
+    unsafe fn FPDFFont_GetGlyphWidth(
         &self,
         font: FPDF_FONT,
         glyph: c_uint,
@@ -9330,7 +10037,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the handle to the segment, or `NULL` on faiure.
     #[allow(non_snake_case)]
-    fn FPDFFont_GetGlyphPath(
+    unsafe fn FPDFFont_GetGlyphPath(
         &self,
         font: FPDF_FONT,
         glyph: c_uint,
@@ -9343,7 +10050,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of objects in `glyphpath` or -1 on failure.
     #[allow(non_snake_case)]
-    fn FPDFGlyphPath_CountGlyphSegments(&self, glyphpath: FPDF_GLYPHPATH) -> c_int;
+    unsafe fn FPDFGlyphPath_CountGlyphSegments(&self, glyphpath: FPDF_GLYPHPATH) -> c_int;
 
     /// Gets the segment in `glyphpath` at `index`.
     ///
@@ -9353,7 +10060,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the handle to the segment, or `NULL` on faiure.
     #[allow(non_snake_case)]
-    fn FPDFGlyphPath_GetGlyphPathSegment(
+    unsafe fn FPDFGlyphPath_GetGlyphPathSegment(
         &self,
         glyphpath: FPDF_GLYPHPATH,
         index: c_int,
@@ -9363,7 +10070,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `document`    -   Handle to the loaded document.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetPrintScaling(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
+    unsafe fn FPDF_VIEWERREF_GetPrintScaling(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
 
     /// Returns the number of copies to be printed.
     ///
@@ -9371,7 +10078,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of copies to be printed.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetNumCopies(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDF_VIEWERREF_GetNumCopies(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Page numbers to initialize print dialog box when file is printed.
     ///
@@ -9379,7 +10086,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the print page range to be used for printing.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetPrintPageRange(&self, document: FPDF_DOCUMENT) -> FPDF_PAGERANGE;
+    unsafe fn FPDF_VIEWERREF_GetPrintPageRange(&self, document: FPDF_DOCUMENT) -> FPDF_PAGERANGE;
 
     /// Returns the number of elements in a `FPDF_PAGERANGE`.
     ///
@@ -9387,7 +10094,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of elements in the page range. Returns 0 on error.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetPrintPageRangeCount(&self, pagerange: FPDF_PAGERANGE) -> size_t;
+    unsafe fn FPDF_VIEWERREF_GetPrintPageRangeCount(&self, pagerange: FPDF_PAGERANGE) -> size_t;
 
     /// Returns an element from a `FPDF_PAGERANGE`.
     ///
@@ -9398,7 +10105,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// Returns the value of the element in the page range at a given index.
     /// Returns -1 on error.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetPrintPageRangeElement(
+    unsafe fn FPDF_VIEWERREF_GetPrintPageRangeElement(
         &self,
         pagerange: FPDF_PAGERANGE,
         index: size_t,
@@ -9410,7 +10117,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the paper handling option to be used when printing.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetDuplex(&self, document: FPDF_DOCUMENT) -> FPDF_DUPLEXTYPE;
+    unsafe fn FPDF_VIEWERREF_GetDuplex(&self, document: FPDF_DOCUMENT) -> FPDF_DUPLEXTYPE;
 
     /// Gets the contents for a viewer ref, with a given key. The value must
     /// be of type "name".
@@ -9430,7 +10137,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// as when `document` is invalid. If `length` is less than the required length, or
     /// `buffer` is `NULL`, `buffer` will not be modified.
     #[allow(non_snake_case)]
-    fn FPDF_VIEWERREF_GetName(
+    unsafe fn FPDF_VIEWERREF_GetName(
         &self,
         document: FPDF_DOCUMENT,
         key: &str,
@@ -9444,7 +10151,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the count of named destinations.
     #[allow(non_snake_case)]
-    fn FPDF_CountNamedDests(&self, document: FPDF_DOCUMENT) -> FPDF_DWORD;
+    unsafe fn FPDF_CountNamedDests(&self, document: FPDF_DOCUMENT) -> FPDF_DWORD;
 
     /// Gets a the destination handle for the given name.
     ///
@@ -9454,7 +10161,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the destination.
     #[allow(non_snake_case)]
-    fn FPDF_GetNamedDestByName(&self, document: FPDF_DOCUMENT, name: &str) -> FPDF_DEST;
+    unsafe fn FPDF_GetNamedDestByName(&self, document: FPDF_DOCUMENT, name: &str) -> FPDF_DEST;
 
     /// Gets the named destination by index.
     ///
@@ -9478,7 +10185,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// If `buflen` is not sufficiently large, it will be set to -1 upon return.
     #[allow(non_snake_case)]
-    fn FPDF_GetNamedDest(
+    unsafe fn FPDF_GetNamedDest(
         &self,
         document: FPDF_DOCUMENT,
         index: c_int,
@@ -9492,7 +10199,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the number of embedded files in `document`.
     #[allow(non_snake_case)]
-    fn FPDFDoc_GetAttachmentCount(&self, document: FPDF_DOCUMENT) -> c_int;
+    unsafe fn FPDFDoc_GetAttachmentCount(&self, document: FPDF_DOCUMENT) -> c_int;
 
     /// Adds an embedded file with `name` in `document`. If `name` is empty, or if
     /// `name` is the name of a existing embedded file in `document`, or if
@@ -9508,7 +10215,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFDoc_AddAttachment_str].
     #[allow(non_snake_case)]
-    fn FPDFDoc_AddAttachment(
+    unsafe fn FPDFDoc_AddAttachment(
         &self,
         document: FPDF_DOCUMENT,
         name: FPDF_WIDESTRING,
@@ -9527,7 +10234,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns a handle to the new attachment object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFDoc_AddAttachment_str(&self, document: FPDF_DOCUMENT, name: &str) -> FPDF_ATTACHMENT {
+    unsafe fn FPDFDoc_AddAttachment_str(
+        &self,
+        document: FPDF_DOCUMENT,
+        name: &str,
+    ) -> FPDF_ATTACHMENT {
         self.FPDFDoc_AddAttachment(
             document,
             get_pdfium_utf16le_bytes_from_str(name).as_ptr() as FPDF_WIDESTRING,
@@ -9543,7 +10254,11 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the handle to the attachment object, or `NULL` on failure.
     #[allow(non_snake_case)]
-    fn FPDFDoc_GetAttachment(&self, document: FPDF_DOCUMENT, index: c_int) -> FPDF_ATTACHMENT;
+    unsafe fn FPDFDoc_GetAttachment(
+        &self,
+        document: FPDF_DOCUMENT,
+        index: c_int,
+    ) -> FPDF_ATTACHMENT;
 
     /// Deletes the embedded attachment at `index` in `document`. Note that this does
     /// not remove the attachment data from the PDF file; it simply removes the
@@ -9554,9 +10269,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `index`    - the index of the embedded file to be deleted.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFDoc_DeleteAttachment(&self, document: FPDF_DOCUMENT, index: c_int) -> FPDF_BOOL;
+    unsafe fn FPDFDoc_DeleteAttachment(&self, document: FPDF_DOCUMENT, index: c_int) -> FPDF_BOOL;
 
     /// Gets the name of the `attachment` file. `buffer` is only modified if `buflen`
     /// is longer than the length of the file name. On errors, `buffer` is unmodified
@@ -9570,7 +10285,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the file name in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_GetName(
+    unsafe fn FPDFAttachment_GetName(
         &self,
         attachment: FPDF_ATTACHMENT,
         buffer: *mut FPDF_WCHAR,
@@ -9585,7 +10300,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns `true` if `key` exists.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_HasKey(&self, attachment: FPDF_ATTACHMENT, key: &str) -> FPDF_BOOL;
+    unsafe fn FPDFAttachment_HasKey(&self, attachment: FPDF_ATTACHMENT, key: &str) -> FPDF_BOOL;
 
     /// Gets the type of the value corresponding to `key` in the params dictionary of
     /// the embedded `attachment`.
@@ -9596,7 +10311,7 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the type of the dictionary value.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_GetValueType(
+    unsafe fn FPDFAttachment_GetValueType(
         &self,
         attachment: FPDF_ATTACHMENT,
         key: &str,
@@ -9612,12 +10327,12 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value`      - the string value to be set, encoded in UTF-16LE.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     ///
     /// A [&str]-friendly helper function is available for this function.
     /// See [PdfiumLibraryBindings::FPDFAttachment_SetStringValue_str].
     #[allow(non_snake_case)]
-    fn FPDFAttachment_SetStringValue(
+    unsafe fn FPDFAttachment_SetStringValue(
         &self,
         attachment: FPDF_ATTACHMENT,
         key: &str,
@@ -9636,10 +10351,10 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `value`      - the string value to be set.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[inline]
     #[allow(non_snake_case)]
-    fn FPDFAttachment_SetStringValue_str(
+    unsafe fn FPDFAttachment_SetStringValue_str(
         &self,
         attachment: FPDF_ATTACHMENT,
         key: &str,
@@ -9671,10 +10386,84 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the dictionary value string in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_GetStringValue(
+    unsafe fn FPDFAttachment_GetStringValue(
         &self,
         attachment: FPDF_ATTACHMENT,
         key: &str,
+        buffer: *mut FPDF_WCHAR,
+        buflen: c_ulong,
+    ) -> c_ulong;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Sets the string value corresponding to `/Desc` in the file specification dictionary
+    /// (ISO 32000-1:2008 section 7.11.3) of the embedded file `attachment` to the given value.
+    ///
+    ///    `attachment` - handle to an attachment.
+    ///
+    ///    `value`      - the string value to be set as `/Desc`, encoded in UTF-16LE.
+    ///
+    /// Returns `TRUE` if successful.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFAttachment_SetDescription(
+        &self,
+        attachment: FPDF_ATTACHMENT,
+        value: FPDF_WIDESTRING,
+    ) -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// A [&str]-friendly helper function for [PdfiumLibraryBindings::FPDFAttachment_SetDescription].
+    ///
+    /// Sets the string value corresponding to `/Desc` in the file specification dictionary
+    /// (ISO 32000-1:2008 section 7.11.3) of the embedded file `attachment` to the given value.
+    ///
+    ///    `attachment` - handle to an attachment.
+    ///
+    ///    `value`      - the string value to be set as `/Desc`.
+    ///
+    /// Returns `TRUE` if successful.
+    #[inline]
+    #[allow(non_snake_case)]
+    unsafe fn FPDFAttachment_SetDescription_str(
+        &self,
+        attachment: FPDF_ATTACHMENT,
+        value: &str,
+    ) -> FPDF_BOOL {
+        self.FPDFAttachment_SetDescription(
+            attachment,
+            get_pdfium_utf16le_bytes_from_str(value).as_ptr() as FPDF_WIDESTRING,
+        )
+    }
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets the string value corresponding to `/Desc` in the file specification dictionary
+    /// (ISO 32000-1:2008 section 7.11.3) of the embedded file `attachment`.
+    /// `buffer` is only modified if `buflen` is longer than the length of the string's value.
+    ///
+    ///    `attachment` - handle to an attachment.
+    ///
+    ///    `buffer`     - buffer for holding the string value encoded in UTF-16LE.
+    ///
+    ///    `buflen`     - length of the buffer in bytes.
+    ///
+    /// Returns the length of the description string in bytes.
+    /// If the key doesn't exist, or is not a string, then `2` is returned, alongisde an
+    /// empty string. Other errors return `0`.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFAttachment_GetDescription(
+        &self,
+        attachment: FPDF_ATTACHMENT,
         buffer: *mut FPDF_WCHAR,
         buflen: c_ulong,
     ) -> c_ulong;
@@ -9690,9 +10479,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `len`        - length of file data in bytes.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_SetFile(
+    unsafe fn FPDFAttachment_SetFile(
         &self,
         attachment: FPDF_ATTACHMENT,
         document: FPDF_DOCUMENT,
@@ -9720,9 +10509,9 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///    `out_buflen` - pointer to the variable that will receive the minimum buffer
     ///                   size to contain the file data of `attachment`.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_GetFile(
+    unsafe fn FPDFAttachment_GetFile(
         &self,
         attachment: FPDF_ATTACHMENT,
         buffer: *mut c_void,
@@ -9730,7 +10519,15 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
         out_buflen: *mut c_ulong,
     ) -> FPDF_BOOL;
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543",
+        feature = "pdfium_7350"
+    ))]
     /// Get the MIME type (Subtype) of the embedded file `attachment`. `buffer` is
     /// only modified if `buflen` is longer than the length of the MIME type string.
     /// If the Subtype is not found or if there is no file stream, an empty string
@@ -9745,7 +10542,36 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     /// Returns the length of the MIME type string in bytes.
     #[allow(non_snake_case)]
-    fn FPDFAttachment_GetSubtype(
+    unsafe fn FPDFAttachment_GetSubtype(
+        &self,
+        attachment: FPDF_ATTACHMENT,
+        buffer: *mut FPDF_WCHAR,
+        buflen: c_ulong,
+    ) -> c_ulong;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125"
+    ))]
+    /// Gets the associated file relationship string (the `/AFRelationship` entry in
+    /// the file specification dictionary of the embedded file `attachment`; PDF 2.0,
+    /// ISO 32000-2:2020, Table 43), e.g. `Source`, `Data`, `Alternative`, `Supplement`,
+    /// or `Unspecified`. `buffer` is only modified if `buflen` is longer than the length
+    /// of the relationship name.
+    ///
+    ///    `attachment` - handle to an attachment.
+    ///
+    ///    `buffer`     - buffer for holding the relationship name encoded in UTF-16LE.
+    ///
+    ///    `buflen`     - length of the buffer in bytes.
+    ///
+    /// Returns the length of the relationship name in bytes. If the `/AFRelationship`
+    /// entry is absent or is not a name, an empty string is copied to `buffer` and the
+    /// return value is `2`. On other errors, `buffer` is not modified and the return value
+    /// is `0`.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFAttachment_GetAFRelationship(
         &self,
         attachment: FPDF_ATTACHMENT,
         buffer: *mut FPDF_WCHAR,
@@ -9758,12 +10584,64 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `document` - handle to a document.
     ///
-    /// Returns `true` if `document` is a tagged PDF.
+    /// Returns `TRUE` if `document` is a tagged PDF.
     #[allow(non_snake_case)]
-    fn FPDFCatalog_IsTagged(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
+    unsafe fn FPDFCatalog_IsTagged(&self, document: FPDF_DOCUMENT) -> FPDF_BOOL;
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763"
+    ))]
+    /// Gets the language of `document` from the catalog's `Lang` entry.
+    ///
+    ///    `document` - handle to a document.
+    ///
+    ///    `buffer`   - a buffer for the language string. May be `NULL`.
+    ///
+    ///    `buflen`   - the length of the buffer, in bytes. May be `0`.
+    ///
+    /// Returns the number of bytes in the language string, including the trailing `NUL` character.
+    /// The number of bytes is returned regardless of the `buffer` and `buflen` parameters.
+    ///
+    /// Regardless of the platform, the `buffer` is always in UTF-16LE encoding.
+    /// The string is terminated by a UTF16 `NUL` character. If `buflen` is less than the
+    /// required length, or `buffer` is `NULL`, `buffer` will not be modified.
+    ///
+    /// If `document` has no `/Lang` entry, an empty string is written to `buffer` and
+    /// `2` is returned. On error, nothing is written to `buffer` and `0` is returned.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFCatalog_GetLanguage(
+        &self,
+        document: FPDF_DOCUMENT,
+        buffer: *mut FPDF_WCHAR,
+        buflen: c_ulong,
+    ) -> c_ulong;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+    ))]
+    /// Sets the language of `document` to `language`.
+    ///
+    ///    `document` - handle to a document.
+    ///
+    ///    `language` - the language to set to.
+    ///
+    /// Returns `TRUE` on success.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFCatalog_SetLanguage(
+        &self,
+        document: FPDF_DOCUMENT,
+        language: FPDF_WIDESTRING,
+    ) -> FPDF_BOOL;
+
+    #[cfg(any(
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -9778,23 +10656,110 @@ pub trait PdfiumLibraryBindings: Send + Sync + Drop {
     ///
     ///    `language` - the language to set to.
     ///
-    /// Returns `true` on success.
+    /// Returns `TRUE` on success.
     #[allow(non_snake_case)]
-    fn FPDFCatalog_SetLanguage(&self, document: FPDF_DOCUMENT, language: &str) -> FPDF_BOOL;
+    unsafe fn FPDFCatalog_SetLanguage(
+        &self,
+        document: FPDF_DOCUMENT,
+        language: FPDF_BYTESTRING,
+    ) -> FPDF_BOOL;
+
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+    ))]
+    #[allow(non_snake_case)]
+    unsafe fn FPDFCatalog_SetLanguage_str(
+        &self,
+        document: FPDF_DOCUMENT,
+        language: &str,
+    ) -> FPDF_BOOL {
+        self.FPDFCatalog_SetLanguage(
+            document,
+            get_pdfium_utf16le_bytes_from_str(language).as_ptr() as FPDF_WIDESTRING,
+        )
+    }
+
+    #[cfg(any(
+        feature = "pdfium_7543",
+        feature = "pdfium_7350",
+        feature = "pdfium_7215",
+        feature = "pdfium_7123",
+        feature = "pdfium_6996",
+        feature = "pdfium_6721",
+        feature = "pdfium_6666"
+    ))]
+    /// Sets the language of `document` to `language`.
+    ///
+    ///    `document` - handle to a document.
+    ///
+    ///    `language` - the language to set to.
+    ///
+    /// Returns `TRUE` on success.
+    #[allow(non_snake_case)]
+    unsafe fn FPDFCatalog_SetLanguage_str(
+        &self,
+        document: FPDF_DOCUMENT,
+        language: &str,
+    ) -> FPDF_BOOL {
+        let c_language = CString::new(language).unwrap();
+
+        self.FPDFCatalog_SetLanguage(document, c_language.as_ptr())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use crate::utils::test::test_bind_to_pdfium;
 
     #[test]
     fn test_is_true() -> Result<(), PdfiumError> {
-        let pdfium = test_bind_to_pdfium();
+        let pdfium = Pdfium::default();
 
         assert!(!pdfium.bindings().is_true(0));
         assert!(pdfium.bindings().is_true(1));
         assert!(pdfium.bindings().is_true(-1));
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bitmap_buffer_len_does_not_overflow_c_int() {
+        use super::bitmap_buffer_len;
+        use std::ffi::c_int;
+
+        // 48" x 36" at 600 DPI, 4 bytes per pixel: stride 115200, height 21600. The first
+        // assertion is the positive control: the shape really does overflow c_int.
+        let (stride, height): (c_int, c_int) = (115_200, 21_600);
+
+        assert!(stride.checked_mul(height).is_none());
+        assert_eq!(bitmap_buffer_len(stride, height), 2_488_320_000);
+
+        // A product that wraps to a small value is the quiet half of the same bug.
+        assert!(65_536i32.checked_mul(32_768).is_none());
+        assert_eq!(bitmap_buffer_len(65_536, 32_768), 2_147_483_648);
+
+        // Non-positive stride or height is Pdfium's error or empty signal, so zero.
+        assert_eq!(bitmap_buffer_len(0, 100), 0);
+        assert_eq!(bitmap_buffer_len(100, -1), 0);
+        assert_eq!(bitmap_buffer_len(c_int::MIN, c_int::MIN), 0);
+
+        assert_eq!(bitmap_buffer_len(400, 300), 120_000);
+    }
+
+    #[test]
+    fn test_get_handle_from_form() -> Result<(), PdfiumError> {
+        let pdfium = Pdfium::default();
+
+        let document = pdfium.load_pdf_from_file("./test/form-test.pdf", None)?;
+
+        let form = document.form().unwrap();
+
+        assert!(!pdfium.bindings().get_handle_from_form(form).is_null());
 
         Ok(())
     }

@@ -2,9 +2,10 @@
 //! annotations that have been added to a single `PdfPage`.
 
 use crate::bindgen::{FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FORMHANDLE, FPDF_PAGE};
-use crate::bindings::PdfiumLibraryBindings;
 use crate::error::{PdfiumError, PdfiumInternalError};
 use crate::pdf::color::PdfColor;
+#[cfg(feature = "dates")]
+use crate::pdf::date::PdfDate;
 use crate::pdf::document::page::annotation::free_text::PdfPageFreeTextAnnotation;
 use crate::pdf::document::page::annotation::highlight::PdfPageHighlightAnnotation;
 use crate::pdf::document::page::annotation::ink::PdfPageInkAnnotation;
@@ -23,7 +24,8 @@ use crate::pdf::document::page::annotation::{
 use crate::pdf::document::page::object::{PdfPageObject, PdfPageObjectCommon};
 use crate::pdf::document::page::{PdfPage, PdfPageContentRegenerationStrategy, PdfPageIndexCache};
 use crate::pdf::quad_points::PdfQuadPoints;
-use chrono::prelude::*;
+use crate::pdfium::PdfiumLibraryBindingsAccessor;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::os::raw::c_int;
 
@@ -36,7 +38,7 @@ pub struct PdfPageAnnotations<'a> {
     document_handle: FPDF_DOCUMENT,
     page_handle: FPDF_PAGE,
     form_handle: Option<FPDF_FORMHANDLE>,
-    bindings: &'a dyn PdfiumLibraryBindings,
+    lifetime: PhantomData<&'a FPDF_PAGE>,
 }
 
 impl<'a> PdfPageAnnotations<'a> {
@@ -45,13 +47,12 @@ impl<'a> PdfPageAnnotations<'a> {
         document_handle: FPDF_DOCUMENT,
         page_handle: FPDF_PAGE,
         form_handle: Option<FPDF_FORMHANDLE>,
-        bindings: &'a dyn PdfiumLibraryBindings,
     ) -> Self {
         PdfPageAnnotations {
             document_handle,
             page_handle,
             form_handle,
-            bindings,
+            lifetime: PhantomData,
         }
     }
 
@@ -69,16 +70,11 @@ impl<'a> PdfPageAnnotations<'a> {
         self.page_handle
     }
 
-    /// Returns the [PdfiumLibraryBindings] used by this [PdfPageAnnotations] collection.
-    #[inline]
-    pub fn bindings(&self) -> &'a dyn PdfiumLibraryBindings {
-        self.bindings
-    }
-
     /// Returns the total number of annotations that have been added to the containing `PdfPage`.
     #[inline]
     pub fn len(&self) -> PdfPageAnnotationIndex {
-        self.bindings().FPDFPage_GetAnnotCount(self.page_handle) as PdfPageAnnotationIndex
+        (unsafe { self.bindings().FPDFPage_GetAnnotCount(self.page_handle) })
+            as PdfPageAnnotationIndex
     }
 
     /// Returns true if this [PdfPageAnnotations] collection is empty.
@@ -99,9 +95,10 @@ impl<'a> PdfPageAnnotations<'a> {
             return Err(PdfiumError::PageAnnotationIndexOutOfBounds);
         }
 
-        let annotation_handle = self
-            .bindings()
-            .FPDFPage_GetAnnot(self.page_handle, index as c_int);
+        let annotation_handle = unsafe {
+            self.bindings()
+                .FPDFPage_GetAnnot(self.page_handle, index as c_int)
+        };
 
         if annotation_handle.is_null() {
             Err(PdfiumError::PdfiumLibraryInternalError(
@@ -113,7 +110,7 @@ impl<'a> PdfPageAnnotations<'a> {
                 self.page_handle,
                 annotation_handle,
                 self.form_handle,
-                self.bindings,
+                self.bindings(),
             ))
         }
     }
@@ -153,31 +150,28 @@ impl<'a> PdfPageAnnotations<'a> {
     pub(crate) fn create_annotation<T: PdfPageAnnotationCommon>(
         &mut self,
         annotation_type: PdfPageAnnotationType,
-        constructor: fn(
-            FPDF_DOCUMENT,
-            FPDF_PAGE,
-            FPDF_ANNOTATION,
-            &'a dyn PdfiumLibraryBindings,
-        ) -> T,
+        constructor: fn(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION) -> T,
     ) -> Result<T, PdfiumError> {
-        let handle = self
-            .bindings()
-            .FPDFPage_CreateAnnot(self.page_handle(), annotation_type.as_pdfium());
+        let handle = unsafe {
+            self.bindings()
+                .FPDFPage_CreateAnnot(self.page_handle(), annotation_type.as_pdfium())
+        };
 
         if handle.is_null() {
             Err(PdfiumError::PdfiumLibraryInternalError(
                 PdfiumInternalError::Unknown,
             ))
         } else {
-            let mut annotation = constructor(
-                self.document_handle(),
-                self.page_handle(),
-                handle,
-                self.bindings(),
-            );
+            #[cfg_attr(not(feature = "dates"), allow(unused_mut))]
+            let mut annotation = constructor(self.document_handle(), self.page_handle(), handle);
 
-            annotation
-                .set_creation_date(Utc::now())
+            #[cfg(feature = "dates")]
+            let creation_date_result = annotation.set_creation_date(PdfDate::now());
+
+            #[cfg(not(feature = "dates"))]
+            let creation_date_result: Result<(), PdfiumError> = Ok(());
+
+            creation_date_result
                 .and_then(|()| {
                     if let Some(content_regeneration_strategy) =
                         PdfPageIndexCache::get_content_regeneration_strategy_for_page(
@@ -565,18 +559,19 @@ impl<'a> PdfPageAnnotations<'a> {
         &mut self,
         annotation: PdfPageAnnotation<'a>,
     ) -> Result<(), PdfiumError> {
-        let index = self
-            .bindings()
-            .FPDFPage_GetAnnotIndex(self.page_handle(), annotation.handle());
+        let index = unsafe {
+            self.bindings()
+                .FPDFPage_GetAnnotIndex(self.page_handle(), annotation.handle())
+        };
 
         if index == -1 {
             return Err(PdfiumError::PageAnnotationIndexOutOfBounds);
         }
 
-        if self.bindings().is_true(
+        if self.bindings().is_true(unsafe {
             self.bindings()
-                .FPDFPage_RemoveAnnot(self.page_handle(), index),
-        ) {
+                .FPDFPage_RemoveAnnot(self.page_handle(), index)
+        }) {
             if let Some(content_regeneration_strategy) =
                 PdfPageIndexCache::get_content_regeneration_strategy_for_page(
                     self.document_handle(),
@@ -603,6 +598,14 @@ impl<'a> PdfPageAnnotations<'a> {
         }
     }
 }
+
+impl<'a> PdfiumLibraryBindingsAccessor<'a> for PdfPageAnnotations<'a> {}
+
+#[cfg(feature = "thread_safe")]
+unsafe impl<'a> Send for PdfPageAnnotations<'a> {}
+
+#[cfg(feature = "thread_safe")]
+unsafe impl<'a> Sync for PdfPageAnnotations<'a> {}
 
 /// An iterator over all the [PdfPageAnnotation] objects in a [PdfPageAnnotations] collection.
 pub struct PdfPageAnnotationsIterator<'a> {

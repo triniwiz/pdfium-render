@@ -5,7 +5,7 @@ use crate::bindgen::{
     FPDF_ERR_UNKNOWN,
 };
 use std::error::Error;
-use std::ffi::IntoStringError;
+use std::ffi::{IntoStringError, NulError};
 use std::fmt::{Display, Formatter, Result};
 use std::num::ParseIntError;
 
@@ -69,24 +69,26 @@ pub enum PdfiumError {
     PdfiumLibraryBindingsAlreadyInitialized,
 
     UnrecognizedPath,
-    PdfClipPathSegmentIndexOutOfBounds,
+    ClipPathSegmentIndexOutOfBounds,
     PageIndexOutOfBounds,
+    PageObjectIndexOutOfBounds,
+    PageAnnotationIndexOutOfBounds,
     LinkIndexOutOfBounds,
+    CharIndexOutOfBounds,
+    PageStructureElementIndexOutOfBounds,
     UnknownBitmapFormat,
     UnknownBitmapRotation,
     UnknownFormType,
     UnknownFormFieldType,
+    FormFieldOptionIndexOutOfBounds,
+    FormFieldAppearanceStreamUndefined,
     UnknownActionType,
     UnknownAppearanceMode,
     UnknownPageAnnotationVariableTextJustificationType,
-    PageObjectIndexOutOfBounds,
-    PageAnnotationIndexOutOfBounds,
     OwnershipNotAttachedToDocument,
     OwnershipNotAttachedToPage,
     OwnershipAlreadyAttachedToDifferentPage,
     OwnershipNotAttachedToAnnotation,
-    FormFieldOptionIndexOutOfBounds,
-    FormFieldAppearanceStreamUndefined,
     PageFlattenFailure,
     PageMissingEmbeddedThumbnail,
     UnknownPdfPageObjectType,
@@ -97,9 +99,10 @@ pub enum PdfiumError {
     UnknownPdfSecurityHandlerRevision,
     UnknownPdfSignatureModificationDetectionPermissionLevel,
     UnsupportedPdfPageObjectType,
+    NoTextSegmentsInPageText,
     TextSegmentIndexOutOfBounds,
     TextSearchTargetIsEmpty,
-    CharIndexOutOfBounds,
+    NoCharsInPageTextChars,
     NoCharsInPageObject,
     NoCharsInAnnotation,
     NoCharsInRect,
@@ -108,19 +111,22 @@ pub enum PdfiumError {
     UnknownPdfColorSpace,
     InvalidTransformationMatrix,
     SignatureIndexOutOfBounds,
+    SignatureEncodingError,
+    SignatureByteRangeError,
     AttachmentIndexOutOfBounds,
     NoDataInAttachment,
     FontGlyphIndexOutOfBounds,
     UnknownPathSegmentType,
+    NoBezierControlPointsInPathSegment,
     NoPagesInDocument,
     NoPageObjectsInCollection,
     NoPageLinksInCollection,
     NoAnnotationsInCollection,
     PageObjectNotCopyable,
     ImageObjectFiltersNotCopyable,
-    PathObjectBezierControlPointsNotCopyable,
-    PathObjectUnknownSegmentTypeNotCopyable,
-    GroupContainsNonCopyablePageObjects,
+    // PathObjectBezierControlPointsNotCopyable,
+    // PathObjectUnknownSegmentTypeNotCopyable,
+    // GroupContainsNonCopyablePageObjects,
     SourcePageIndexNotInCache,
     NoUriForAction,
     DestinationPageIndexNotAvailable,
@@ -128,6 +134,13 @@ pub enum PdfiumError {
     PageAnnotationAttachmentPointIndexOutOfBounds,
     NoAttachmentPointsInPageAnnotation,
     CoordinateConversionFunctionIndicatedError,
+    InvalidFontSize,
+    InvalidOrMissingTilingPattern,
+    NoLanguageSetInDocumentCatalog,
+
+    /// No color components were defined for the given bookmark, or at least one
+    /// of the defined red, green, or blue components were out of the permitted range.
+    NoColorDefinedForBookmark,
 
     /// Pdfium does not safely support moving page object ownership from one document to another.
     CannotMoveObjectAcrossDocuments,
@@ -229,8 +242,21 @@ pub enum PdfiumError {
     /// `u16` size allowed by `pdfium-render`.
     ImageSizeOutOfBounds,
 
+    #[cfg(not(target_arch = "wasm32"))]
+    /// When constructing a [crate::pdf::bitmap::PdfBitmap] from a raw buffer, the buffer
+    /// must be large enough to contain the bitmap's pixels.
+    ///
+    /// The method which returns this error is not available on WASM.
+    ImageBufferTooSmall,
+
     /// An I/O error occurred during a Pdfium file operation.
     IoError(std::io::Error),
+
+    /// An error occurred during conversion of a given user font path to a CString.
+    InvalidUserFontPath(NulError),
+
+    /// Pdfium does not include a default font provider implementation for the current platform.
+    NoPlatformDefaultFontProvider,
 
     /// A wrapped internal library error from Pdfium's `FPDF_ERR_*` constant values.
     PdfiumLibraryInternalError(PdfiumInternalError),

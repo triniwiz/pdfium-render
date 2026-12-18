@@ -11,6 +11,18 @@ mod bindgen {
     #[cfg(feature = "pdfium_future")]
     include!("bindgen/pdfium_future.rs");
 
+    #[cfg(feature = "pdfium_8179")]
+    include!("bindgen/pdfium_8179.rs");
+
+    #[cfg(feature = "pdfium_8125")]
+    include!("bindgen/pdfium_8125.rs");
+
+    #[cfg(feature = "pdfium_7881")]
+    include!("bindgen/pdfium_7881.rs");
+
+    #[cfg(feature = "pdfium_7763")]
+    include!("bindgen/pdfium_7763.rs");
+
     #[cfg(feature = "pdfium_7543")]
     include!("bindgen/pdfium_7543.rs");
 
@@ -81,6 +93,7 @@ mod bindgen {
 }
 
 mod bindings;
+mod config;
 mod error;
 mod pdf;
 mod pdfium;
@@ -93,11 +106,9 @@ mod utils;
 /// use pdfium_render::prelude::*;
 /// ```
 pub mod prelude {
-    #[allow(deprecated)]
-    // TODO: AJRC - 5-Aug-24 - deprecated items will be removed in release 0.9.0. Tracking issue:
-    // https://github.com/ajrcarey/pdfium-render/issues/36
     pub use crate::{
         bindings::*,
+        config::*,
         error::*,
         pdf::action::*,
         pdf::appearance_mode::*,
@@ -109,6 +120,7 @@ pub mod prelude {
         pdf::document::attachments::*,
         pdf::document::bookmark::*,
         pdf::document::bookmarks::*,
+        pdf::document::catalog::*,
         pdf::document::fonts::*,
         pdf::document::form::*,
         pdf::document::metadata::*,
@@ -148,6 +160,7 @@ pub mod prelude {
         pdf::document::page::field::unknown::*,
         pdf::document::page::field::{PdfFormField, PdfFormFieldCommon, PdfFormFieldType},
         pdf::document::page::links::*,
+        pdf::document::page::object::content_mark::*,
         pdf::document::page::object::group::*,
         pdf::document::page::object::image::*,
         pdf::document::page::object::path::*,
@@ -163,6 +176,7 @@ pub mod prelude {
         pdf::document::page::objects::*,
         pdf::document::page::render_config::*,
         pdf::document::page::size::*,
+        pdf::document::page::structure::*,
         pdf::document::page::text::char::*,
         pdf::document::page::text::chars::*,
         pdf::document::page::text::search::*,
@@ -170,8 +184,7 @@ pub mod prelude {
         pdf::document::page::text::segments::*,
         pdf::document::page::text::*,
         pdf::document::page::{
-            PdfBitmapRotation, PdfPage, PdfPageContentRegenerationStrategy, PdfPageOrientation,
-            PdfPageRenderRotation,
+            PdfPage, PdfPageContentRegenerationStrategy, PdfPageOrientation, PdfPageRenderRotation,
         },
         pdf::document::pages::*,
         pdf::document::permissions::*,
@@ -180,6 +193,7 @@ pub mod prelude {
         pdf::document::{PdfDocument, PdfDocumentVersion},
         pdf::font::glyph::*,
         pdf::font::glyphs::*,
+        pdf::font::provider::*,
         pdf::font::*,
         pdf::link::*,
         pdf::matrix::*,
@@ -191,12 +205,14 @@ pub mod prelude {
         pdf::rect::*,
         pdfium::*,
     };
+
+    #[cfg(feature = "dates")]
+    pub use crate::pdf::date::*;
 }
 
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use crate::utils::test::test_bind_to_pdfium;
     use image_025::ImageFormat;
     use std::fs::File;
     use std::path::Path;
@@ -232,7 +248,7 @@ mod tests {
 
             for (index, page) in document.pages().iter().enumerate() {
                 page.render_with_config(&render_config)?
-                    .as_image() // Renders this page to an Image::DynamicImage...
+                    .as_image()? // Renders this page to an Image::DynamicImage...
                     .into_rgb8() // ... then converts it to an Image::Image ...
                     .save_with_format(format!("test-page-{}.jpg", index), ImageFormat::Jpeg) // ... and saves it to a file.
                     .map_err(|_| PdfiumError::ImageError)?;
@@ -261,7 +277,7 @@ mod tests {
         for (index, page) in document.pages().iter().enumerate() {
             let result = page
                 .render_with_config(&render_config)?
-                .as_image()
+                .as_image()?
                 .into_rgb8()
                 .save_with_format(format!("form-test-page-{}.jpg", index), ImageFormat::Jpeg);
 
@@ -284,7 +300,7 @@ mod tests {
         // Confirms that a reader given to Pdfium::load_pdf_from_reader() does not need
         // a lifetime longer than that of the PdfDocument it is used to create.
 
-        let pdfium = test_bind_to_pdfium();
+        let pdfium = Pdfium::default();
 
         let paths = ["test/form-test.pdf", "test/annotations-test.pdf"];
 
@@ -303,5 +319,32 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn load_pdf_from_raw() -> Result<(), PdfiumError> {
+        let pdfium = Pdfium::default();
+
+        let bytes = std::fs::read("test/export-test.pdf").map_err(PdfiumError::IoError)?;
+
+        // Keep the backing buffer alive until the adopted document is dropped.
+
+        let handle = unsafe { pdfium.bindings().FPDF_LoadMemDocument64(&bytes, None) };
+
+        let document = unsafe { pdfium.load_pdf_from_handle(handle) }?;
+
+        assert_eq!(document.pages().len(), 7);
+
+        Ok(())
+    }
+
+    #[test]
+    fn load_pdf_from_raw_reports_load_failure() {
+        let pdfium = Pdfium::default();
+
+        let handle = unsafe { pdfium.bindings().FPDF_LoadMemDocument64(&[], None) };
+
+        assert!(handle.is_null());
+        assert!(unsafe { pdfium.load_pdf_from_handle(handle) }.is_err());
     }
 }

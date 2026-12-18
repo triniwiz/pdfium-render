@@ -2,7 +2,6 @@
 //! in a [PdfPageTextChars] collection.
 
 use crate::bindgen::{FPDF_DOCUMENT, FPDF_PAGE, FPDF_TEXTPAGE, FS_MATRIX, FS_RECTF};
-use crate::bindings::PdfiumLibraryBindings;
 use crate::create_transform_getters;
 use crate::error::{PdfiumError, PdfiumInternalError};
 use crate::pdf::color::PdfColor;
@@ -12,12 +11,18 @@ use crate::pdf::font::{FpdfFontDescriptorFlags, PdfFontWeight};
 use crate::pdf::matrix::{PdfMatrix, PdfMatrixValue};
 use crate::pdf::points::PdfPoints;
 use crate::pdf::rect::PdfRect;
+use crate::pdfium::PdfiumLibraryBindingsAccessor;
 use crate::utils::mem::create_byte_buffer;
 use std::convert::TryInto;
-use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::os::raw::c_void;
 
 #[cfg(any(
     feature = "pdfium_future",
+    feature = "pdfium_8179",
+    feature = "pdfium_8125",
+    feature = "pdfium_7881",
+    feature = "pdfium_7763",
     feature = "pdfium_7543",
     feature = "pdfium_7350",
     feature = "pdfium_7215",
@@ -41,7 +46,7 @@ pub struct PdfPageTextChar<'a> {
     page_handle: FPDF_PAGE,
     text_page_handle: FPDF_TEXTPAGE,
     index: i32,
-    bindings: &'a dyn PdfiumLibraryBindings,
+    lifetime: PhantomData<&'a FPDF_TEXTPAGE>,
 }
 
 impl<'a> PdfPageTextChar<'a> {
@@ -51,14 +56,13 @@ impl<'a> PdfPageTextChar<'a> {
         page_handle: FPDF_PAGE,
         text_page_handle: FPDF_TEXTPAGE,
         index: i32,
-        bindings: &'a dyn PdfiumLibraryBindings,
     ) -> Self {
         PdfPageTextChar {
             document_handle,
             page_handle,
             text_page_handle,
             index,
-            bindings,
+            lifetime: PhantomData,
         }
     }
 
@@ -80,12 +84,6 @@ impl<'a> PdfPageTextChar<'a> {
         self.text_page_handle
     }
 
-    /// Returns the [PdfiumLibraryBindings] used by this [PdfPageTextChar].
-    #[inline]
-    pub fn bindings(&self) -> &'a dyn PdfiumLibraryBindings {
-        self.bindings
-    }
-
     #[inline]
     pub fn index(&self) -> PdfPageTextCharIndex {
         self.index as PdfPageTextCharIndex
@@ -98,8 +96,10 @@ impl<'a> PdfPageTextChar<'a> {
     /// Unicode literal, use the [PdfPageTextChar::unicode_string] function.
     #[inline]
     pub fn unicode_value(&self) -> u32 {
-        self.bindings
-            .FPDFText_GetUnicode(self.text_page_handle, self.index)
+        unsafe {
+            self.bindings()
+                .FPDFText_GetUnicode(self.text_page_handle, self.index)
+        }
     }
 
     /// Returns Rust's Unicode `char` representation for this character, if available.
@@ -107,6 +107,8 @@ impl<'a> PdfPageTextChar<'a> {
     /// To return the raw Unicode literal value for this character,
     /// use the [PdfPageTextChar::unicode_value] function. To return the string representation of
     /// this `char`, use the [PdfPageTextChar::unicode_string] function.
+    /// If an error occurred during mapping of this character to Unicode,
+    /// [PdfPageTextChar::has_unicode_map_error] will indicate an error state.
     #[inline]
     pub fn unicode_char(&self) -> Option<char> {
         char::from_u32(self.unicode_value())
@@ -121,6 +123,23 @@ impl<'a> PdfPageTextChar<'a> {
     #[inline]
     pub fn unicode_string(&self) -> Option<String> {
         self.unicode_char().map(|char| char.to_string())
+    }
+
+    /// Returns `true` if Pdfium could not map this character to Unicode, in which case
+    /// [PdfPageTextChar::unicode_value] holds the font's raw character code rather than real text.
+    pub fn has_unicode_map_error(&self) -> Result<bool, PdfiumError> {
+        unsafe {
+            match self
+                .bindings()
+                .FPDFText_HasUnicodeMapError(self.text_page_handle, self.index)
+            {
+                1 => Ok(false), // Character has an invalid Unicode mapping
+                0 => Ok(true),  // Character has no known Unicode mapping issue
+                _ => Err(PdfiumError::PdfiumLibraryInternalError(
+                    PdfiumInternalError::Unknown,
+                )),
+            }
+        }
     }
 
     /// Returns the effective size of this character when rendered, taking into account both the
@@ -142,10 +161,12 @@ impl<'a> PdfPageTextChar<'a> {
     /// [PdfPageTextChar::scaled_font_size] function.
     #[inline]
     pub fn unscaled_font_size(&self) -> PdfPoints {
-        PdfPoints::new(
-            self.bindings
-                .FPDFText_GetFontSize(self.text_page_handle, self.index) as f32,
-        )
+        unsafe {
+            PdfPoints::new(
+                self.bindings()
+                    .FPDFText_GetFontSize(self.text_page_handle, self.index) as f32,
+            )
+        }
     }
 
     /// Returns the font name and raw font descriptor flags for the font applied to this character.
@@ -161,13 +182,15 @@ impl<'a> PdfPageTextChar<'a> {
 
         let mut flags = 0;
 
-        let buffer_length = self.bindings.FPDFText_GetFontInfo(
-            self.text_page_handle,
-            self.index,
-            std::ptr::null_mut(),
-            0,
-            &mut flags,
-        );
+        let buffer_length = unsafe {
+            self.bindings().FPDFText_GetFontInfo(
+                self.text_page_handle,
+                self.index,
+                std::ptr::null_mut(),
+                0,
+                &mut flags,
+            )
+        };
 
         if buffer_length == 0 {
             // The font name is not present.
@@ -180,13 +203,15 @@ impl<'a> PdfPageTextChar<'a> {
 
         let mut buffer = create_byte_buffer(buffer_length as usize);
 
-        let result = self.bindings.FPDFText_GetFontInfo(
-            self.text_page_handle,
-            self.index,
-            buffer.as_mut_ptr() as *mut c_void,
-            buffer_length,
-            &mut flags,
-        );
+        let result = unsafe {
+            self.bindings().FPDFText_GetFontInfo(
+                self.text_page_handle,
+                self.index,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer_length,
+                &mut flags,
+            )
+        };
 
         assert_eq!(result, buffer_length);
 
@@ -211,10 +236,10 @@ impl<'a> PdfPageTextChar<'a> {
     /// Pdfium may not reliably return the correct value of this property for built-in fonts.
     #[inline]
     pub fn font_weight(&self) -> Option<PdfFontWeight> {
-        PdfFontWeight::from_pdfium(
-            self.bindings
-                .FPDFText_GetFontWeight(self.text_page_handle, self.index),
-        )
+        PdfFontWeight::from_pdfium(unsafe {
+            self.bindings()
+                .FPDFText_GetFontWeight(self.text_page_handle, self.index)
+        })
     }
 
     /// Returns the raw font descriptor bitflags for the font applied to this character.
@@ -342,6 +367,10 @@ impl<'a> PdfPageTextChar<'a> {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -353,9 +382,10 @@ impl<'a> PdfPageTextChar<'a> {
     ))]
     /// Returns the page text object that contains this character.
     pub fn text_object(&self) -> Result<PdfPageTextObject<'_>, PdfiumError> {
-        let object_handle = self
-            .bindings()
-            .FPDFText_GetTextObject(self.text_page_handle(), self.index);
+        let object_handle = unsafe {
+            self.bindings()
+                .FPDFText_GetTextObject(self.text_page_handle(), self.index)
+        };
 
         if object_handle.is_null() {
             Err(PdfiumError::PdfiumLibraryInternalError(
@@ -365,13 +395,16 @@ impl<'a> PdfPageTextChar<'a> {
             Ok(PdfPageTextObject::from_pdfium(
                 object_handle,
                 PdfPageObjectOwnership::owned_by_page(self.document_handle(), self.page_handle()),
-                self.bindings(),
             ))
         }
     }
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -405,30 +438,29 @@ impl<'a> PdfPageTextChar<'a> {
     ))]
     /// Returns the text rendering mode for this character.
     pub fn render_mode(&self) -> Result<PdfPageTextRenderMode, PdfiumError> {
-        PdfPageTextRenderMode::from_pdfium(
+        PdfPageTextRenderMode::from_pdfium(unsafe {
             self.bindings()
-                .FPDFText_GetTextRenderMode(self.text_page_handle, self.index),
-        )
+                .FPDFText_GetTextRenderMode(self.text_page_handle, self.index)
+        })
     }
 
     /// Returns the fill color applied to this character.
     pub fn fill_color(&self) -> Result<PdfColor, PdfiumError> {
         let mut r = 0;
-
         let mut g = 0;
-
         let mut b = 0;
-
         let mut a = 0;
 
-        if self.bindings.is_true(self.bindings.FPDFText_GetFillColor(
-            self.text_page_handle,
-            self.index,
-            &mut r,
-            &mut g,
-            &mut b,
-            &mut a,
-        )) {
+        if self.bindings().is_true(unsafe {
+            self.bindings().FPDFText_GetFillColor(
+                self.text_page_handle,
+                self.index,
+                &mut r,
+                &mut g,
+                &mut b,
+                &mut a,
+            )
+        }) {
             Ok(PdfColor::new(
                 r.try_into()
                     .map_err(PdfiumError::UnableToConvertPdfiumColorValueToRustu8)?,
@@ -447,24 +479,20 @@ impl<'a> PdfPageTextChar<'a> {
     /// Returns the stroke color applied to this character.
     pub fn stroke_color(&self) -> Result<PdfColor, PdfiumError> {
         let mut r = 0;
-
         let mut g = 0;
-
         let mut b = 0;
-
         let mut a = 0;
 
-        if self
-            .bindings()
-            .is_true(self.bindings.FPDFText_GetStrokeColor(
+        if self.bindings().is_true(unsafe {
+            self.bindings().FPDFText_GetStrokeColor(
                 self.text_page_handle(),
                 self.index,
                 &mut r,
                 &mut g,
                 &mut b,
                 &mut a,
-            ))
-        {
+            )
+        }) {
             Ok(PdfColor::new(
                 r.try_into()
                     .map_err(PdfiumError::UnableToConvertPdfiumColorValueToRustu8)?,
@@ -489,11 +517,12 @@ impl<'a> PdfPageTextChar<'a> {
     /// Returns the rotation angle of this character, expressed in radians.
     #[inline]
     pub fn angle_radians(&self) -> Result<f32, PdfiumError> {
-        let result = self
-            .bindings
-            .FPDFText_GetCharAngle(self.text_page_handle, self.index);
+        let result = unsafe {
+            self.bindings()
+                .FPDFText_GetCharAngle(self.text_page_handle, self.index)
+        };
 
-        if result == -1.0 {
+        if result.is_sign_negative() {
             Err(PdfiumError::PdfiumFunctionReturnValueIndicatedFailure)
         } else {
             Ok(result)
@@ -507,21 +536,20 @@ impl<'a> PdfPageTextChar<'a> {
     /// [PdfPageTextChar::loose_bounds] function.
     pub fn tight_bounds(&self) -> Result<PdfRect, PdfiumError> {
         let mut left = 0.0;
-
         let mut bottom = 0.0;
-
         let mut right = 0.0;
-
         let mut top = 0.0;
 
-        let result = self.bindings().FPDFText_GetCharBox(
-            self.text_page_handle(),
-            self.index,
-            &mut left,
-            &mut right,
-            &mut bottom,
-            &mut top,
-        );
+        let result = unsafe {
+            self.bindings().FPDFText_GetCharBox(
+                self.text_page_handle(),
+                self.index,
+                &mut left,
+                &mut right,
+                &mut bottom,
+                &mut top,
+            )
+        };
 
         PdfRect::from_pdfium_as_result(
             result,
@@ -547,11 +575,13 @@ impl<'a> PdfPageTextChar<'a> {
             bottom: 0.0,
         };
 
-        let result = self.bindings.FPDFText_GetLooseCharBox(
-            self.text_page_handle(),
-            self.index,
-            &mut bounds,
-        );
+        let result = unsafe {
+            self.bindings().FPDFText_GetLooseCharBox(
+                self.text_page_handle(),
+                self.index,
+                &mut bounds,
+            )
+        };
 
         PdfRect::from_pdfium_as_result(result, bounds, self.bindings())
     }
@@ -567,11 +597,10 @@ impl<'a> PdfPageTextChar<'a> {
             f: 0.0,
         };
 
-        if self.bindings().is_true(self.bindings().FPDFText_GetMatrix(
-            self.text_page_handle(),
-            self.index,
-            &mut matrix,
-        )) {
+        if self.bindings().is_true(unsafe {
+            self.bindings()
+                .FPDFText_GetMatrix(self.text_page_handle(), self.index, &mut matrix)
+        }) {
             Ok(PdfMatrix::from_pdfium(matrix))
         } else {
             Err(PdfiumError::PdfiumLibraryInternalError(
@@ -592,15 +621,14 @@ impl<'a> PdfPageTextChar<'a> {
 
         let mut y = 0.0;
 
-        if self
-            .bindings()
-            .is_true(self.bindings().FPDFText_GetCharOrigin(
+        if self.bindings().is_true(unsafe {
+            self.bindings().FPDFText_GetCharOrigin(
                 self.text_page_handle(),
                 self.index,
                 &mut x,
                 &mut y,
-            ))
-        {
+            )
+        }) {
             Ok((PdfPoints::new(x as f32), PdfPoints::new(y as f32)))
         } else {
             Err(PdfiumError::PdfiumLibraryInternalError(
@@ -637,10 +665,10 @@ impl<'a> PdfPageTextChar<'a> {
     /// certain spacing, breaking, and justification-related characters.
     #[inline]
     pub fn is_generated(&self) -> Result<bool, PdfiumError> {
-        match self
-            .bindings()
-            .FPDFText_IsGenerated(self.text_page_handle(), self.index)
-        {
+        match unsafe {
+            self.bindings()
+                .FPDFText_IsGenerated(self.text_page_handle(), self.index)
+        } {
             1 => Ok(true),
             0 => Ok(false),
             _ => Err(PdfiumError::PdfiumLibraryInternalError(
@@ -651,6 +679,10 @@ impl<'a> PdfPageTextChar<'a> {
 
     #[cfg(any(
         feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
         feature = "pdfium_7543",
         feature = "pdfium_7350",
         feature = "pdfium_7215",
@@ -676,10 +708,10 @@ impl<'a> PdfPageTextChar<'a> {
     /// Returns `true` if this character is recognized as a hyphen by Pdfium.
     #[inline]
     pub fn is_hyphen(&self) -> Result<bool, PdfiumError> {
-        match self
-            .bindings()
-            .FPDFText_IsHyphen(self.text_page_handle(), self.index)
-        {
+        match unsafe {
+            self.bindings()
+                .FPDFText_IsHyphen(self.text_page_handle(), self.index)
+        } {
             1 => Ok(true),
             0 => Ok(false),
             _ => Err(PdfiumError::PdfiumLibraryInternalError(
@@ -688,3 +720,11 @@ impl<'a> PdfPageTextChar<'a> {
         }
     }
 }
+
+impl<'a> PdfiumLibraryBindingsAccessor<'a> for PdfPageTextChar<'a> {}
+
+#[cfg(feature = "thread_safe")]
+unsafe impl<'a> Send for PdfPageTextChar<'a> {}
+
+#[cfg(feature = "thread_safe")]
+unsafe impl<'a> Sync for PdfPageTextChar<'a> {}

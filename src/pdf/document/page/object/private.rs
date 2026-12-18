@@ -10,7 +10,6 @@ pub(crate) mod internal {
     use crate::bindgen::{
         FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_PAGE, FPDF_PAGEOBJECT, FS_MATRIX, FS_RECTF,
     };
-    use crate::bindings::PdfiumLibraryBindings;
     use crate::error::{PdfiumError, PdfiumInternalError};
     use crate::pdf::document::page::annotation::objects::PdfPageAnnotationObjects;
     use crate::pdf::document::page::object::group::PdfPageGroupObject;
@@ -25,16 +24,24 @@ pub(crate) mod internal {
     use crate::pdf::matrix::{PdfMatrix, PdfMatrixValue};
     use crate::pdf::quad_points::PdfQuadPoints;
     use crate::pdf::rect::PdfRect;
+    use crate::pdfium::PdfiumLibraryBindingsAccessor;
     use std::os::raw::c_double;
 
-    #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+    #[cfg(any(
+        feature = "pdfium_future",
+        feature = "pdfium_8179",
+        feature = "pdfium_8125",
+        feature = "pdfium_7881",
+        feature = "pdfium_7763",
+        feature = "pdfium_7543",
+        feature = "pdfium_7350"
+    ))]
     use crate::pdf::document::page::objects::common::{PdfPageObjectIndex, PdfPageObjectsCommon};
 
     /// Internal crate-specific functionality common to all [PdfPageObject] objects.
-    pub(crate) trait PdfPageObjectPrivate<'a>: PdfPageObjectCommon<'a> {
-        /// Returns the [PdfiumLibraryBindings] used by this [PdfPageObject].
-        fn bindings(&self) -> &dyn PdfiumLibraryBindings;
-
+    pub(crate) trait PdfPageObjectPrivate<'a>:
+        PdfPageObjectCommon<'a> + PdfiumLibraryBindingsAccessor<'a>
+    {
         /// Returns the internal `FPDF_PAGEOBJECT` handle for this [PdfPageObject].
         fn object_handle(&self) -> FPDF_PAGEOBJECT;
 
@@ -61,8 +68,10 @@ pub(crate) mod internal {
             document_handle: FPDF_DOCUMENT,
             page_handle: FPDF_PAGE,
         ) -> Result<(), PdfiumError> {
-            self.bindings()
-                .FPDFPage_InsertObject(page_handle, self.object_handle());
+            unsafe {
+                self.bindings()
+                    .FPDFPage_InsertObject(page_handle, self.object_handle());
+            }
 
             self.set_ownership(PdfPageObjectOwnership::owned_by_page(
                 document_handle,
@@ -72,7 +81,15 @@ pub(crate) mod internal {
             self.regenerate_content_after_mutation()
         }
 
-        #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+        #[cfg(any(
+            feature = "pdfium_future",
+            feature = "pdfium_8179",
+            feature = "pdfium_8125",
+            feature = "pdfium_7881",
+            feature = "pdfium_7763",
+            feature = "pdfium_7543",
+            feature = "pdfium_7350"
+        ))]
         /// Adds this [PdfPageObject] to the given [PdfPageObjects] collection, inserting
         /// it into the existing collection at the given positional index.
         #[inline]
@@ -98,21 +115,29 @@ pub(crate) mod internal {
             }
         }
 
-        #[cfg(any(feature = "pdfium_future", feature = "pdfium_7350"))]
+        #[cfg(any(
+            feature = "pdfium_future",
+            feature = "pdfium_8179",
+            feature = "pdfium_8125",
+            feature = "pdfium_7881",
+            feature = "pdfium_7763",
+            feature = "pdfium_7543",
+            feature = "pdfium_7350"
+        ))]
         fn insert_object_on_page_handle(
             &mut self,
             document_handle: FPDF_DOCUMENT,
             page_handle: FPDF_PAGE,
             index: PdfPageObjectIndex,
         ) -> Result<(), PdfiumError> {
-            if self
-                .bindings()
-                .is_true(self.bindings().FPDFPage_InsertObjectAtIndex(
-                    page_handle,
-                    self.object_handle(),
-                    index,
-                ))
-            {
+            if unsafe {
+                self.bindings()
+                    .is_true(self.bindings().FPDFPage_InsertObjectAtIndex(
+                        page_handle,
+                        self.object_handle(),
+                        index,
+                    ))
+            } {
                 self.set_ownership(PdfPageObjectOwnership::owned_by_page(
                     document_handle,
                     page_handle,
@@ -130,10 +155,10 @@ pub(crate) mod internal {
         fn remove_object_from_page(&mut self) -> Result<(), PdfiumError> {
             match self.ownership() {
                 PdfPageObjectOwnership::Page(ownership) => {
-                    if self.bindings().is_true(
+                    if self.bindings().is_true(unsafe {
                         self.bindings()
-                            .FPDFPage_RemoveObject(ownership.page_handle(), self.object_handle()),
-                    ) {
+                            .FPDFPage_RemoveObject(ownership.page_handle(), self.object_handle())
+                    }) {
                         match PdfPageIndexCache::get_content_regeneration_strategy_for_page(
                             ownership.document_handle(),
                             ownership.page_handle(),
@@ -167,13 +192,12 @@ pub(crate) mod internal {
         ) -> Result<(), PdfiumError> {
             match annotation_objects.ownership() {
                 PdfPageObjectOwnership::AttachedAnnotation(ownership) => {
-                    if self
-                        .bindings()
-                        .is_true(self.bindings().FPDFAnnot_AppendObject(
+                    if self.bindings().is_true(unsafe {
+                        self.bindings().FPDFAnnot_AppendObject(
                             ownership.annotation_handle(),
                             self.object_handle(),
-                        ))
-                    {
+                        )
+                    }) {
                         self.set_ownership(PdfPageObjectOwnership::owned_by_attached_annotation(
                             ownership.document_handle(),
                             ownership.page_handle(),
@@ -187,13 +211,12 @@ pub(crate) mod internal {
                     }
                 }
                 PdfPageObjectOwnership::UnattachedAnnotation(ownership) => {
-                    if self
-                        .bindings()
-                        .is_true(self.bindings().FPDFAnnot_AppendObject(
+                    if self.bindings().is_true(unsafe {
+                        self.bindings().FPDFAnnot_AppendObject(
                             ownership.annotation_handle(),
                             self.object_handle(),
-                        ))
-                    {
+                        )
+                    }) {
                         self.set_ownership(PdfPageObjectOwnership::owned_by_unattached_annotation(
                             ownership.document_handle(),
                             ownership.annotation_handle(),
@@ -218,10 +241,10 @@ pub(crate) mod internal {
                     if let Some(index) =
                         self.get_index_for_annotation(ownership.annotation_handle())
                     {
-                        if self.bindings().is_true(
+                        if self.bindings().is_true(unsafe {
                             self.bindings()
-                                .FPDFAnnot_RemoveObject(ownership.annotation_handle(), index),
-                        ) {
+                                .FPDFAnnot_RemoveObject(ownership.annotation_handle(), index)
+                        }) {
                             match PdfPageIndexCache::get_content_regeneration_strategy_for_page(
                                 ownership.document_handle(),
                                 ownership.page_handle(),
@@ -253,10 +276,10 @@ pub(crate) mod internal {
                     if let Some(index) =
                         self.get_index_for_annotation(ownership.annotation_handle())
                     {
-                        if self.bindings().is_true(
+                        if self.bindings().is_true(unsafe {
                             self.bindings()
-                                .FPDFAnnot_RemoveObject(ownership.annotation_handle(), index),
-                        ) {
+                                .FPDFAnnot_RemoveObject(ownership.annotation_handle(), index)
+                        }) {
                             self.set_ownership(PdfPageObjectOwnership::unowned());
                             self.regenerate_content_after_mutation()
                         } else {
@@ -280,8 +303,9 @@ pub(crate) mod internal {
         fn get_index_for_annotation(&self, annotation_handle: FPDF_ANNOTATION) -> Option<i32> {
             let mut result = None;
 
-            for i in 0..self.bindings().FPDFAnnot_GetObjectCount(annotation_handle) {
-                if self.object_handle() == self.bindings().FPDFAnnot_GetObject(annotation_handle, i)
+            for i in 0..(unsafe { self.bindings().FPDFAnnot_GetObjectCount(annotation_handle) }) {
+                if self.object_handle()
+                    == unsafe { self.bindings().FPDFAnnot_GetObject(annotation_handle, i) }
                 {
                     result = Some(i);
 
@@ -296,23 +320,25 @@ pub(crate) mod internal {
         fn has_transparency_impl(&self) -> bool {
             let bindings = self.bindings();
 
-            bindings.is_true(bindings.FPDFPageObj_HasTransparency(self.object_handle()))
+            bindings.is_true(unsafe { bindings.FPDFPageObj_HasTransparency(self.object_handle()) })
         }
 
         /// Internal implementation of [PdfPageObjectCommon::bounds()].
         fn bounds_impl(&self) -> Result<PdfQuadPoints, PdfiumError> {
-            match PdfPageObjectType::from_pdfium(
-                self.bindings().FPDFPageObj_GetType(self.object_handle()) as u32,
-            ) {
+            match PdfPageObjectType::from_pdfium(unsafe {
+                self.bindings().FPDFPageObj_GetType(self.object_handle())
+            } as u32)
+            {
                 Ok(PdfPageObjectType::Text) | Ok(PdfPageObjectType::Image) => {
                     // Text and image page objects support tight fitting bounds via the
                     // FPDFPageObject_GetRotatedBounds() function.
 
                     let mut points = PdfQuadPoints::ZERO.as_pdfium();
 
-                    let result = self
-                        .bindings()
-                        .FPDFPageObj_GetRotatedBounds(self.object_handle(), &mut points);
+                    let result = unsafe {
+                        self.bindings()
+                            .FPDFPageObj_GetRotatedBounds(self.object_handle(), &mut points)
+                    };
 
                     PdfQuadPoints::from_pdfium_as_result(result, points, self.bindings())
                 }
@@ -320,20 +346,19 @@ pub(crate) mod internal {
                     // All other page objects support the FPDFPageObj_GetBounds() function.
 
                     let mut left = 0.0;
-
                     let mut bottom = 0.0;
-
                     let mut right = 0.0;
-
                     let mut top = 0.0;
 
-                    let result = self.bindings().FPDFPageObj_GetBounds(
-                        self.object_handle(),
-                        &mut left,
-                        &mut bottom,
-                        &mut right,
-                        &mut top,
-                    );
+                    let result = unsafe {
+                        self.bindings().FPDFPageObj_GetBounds(
+                            self.object_handle(),
+                            &mut left,
+                            &mut bottom,
+                            &mut right,
+                            &mut top,
+                        )
+                    };
 
                     PdfRect::from_pdfium_as_result(
                         result,
@@ -361,15 +386,17 @@ pub(crate) mod internal {
             e: PdfMatrixValue,
             f: PdfMatrixValue,
         ) -> Result<(), PdfiumError> {
-            self.bindings().FPDFPageObj_Transform(
-                self.object_handle(),
-                a as c_double,
-                b as c_double,
-                c as c_double,
-                d as c_double,
-                e as c_double,
-                f as c_double,
-            );
+            unsafe {
+                self.bindings().FPDFPageObj_Transform(
+                    self.object_handle(),
+                    a as c_double,
+                    b as c_double,
+                    c as c_double,
+                    d as c_double,
+                    e as c_double,
+                    f as c_double,
+                );
+            }
 
             self.regenerate_content_after_mutation()
         }
@@ -385,10 +412,10 @@ pub(crate) mod internal {
                 f: 0.0,
             };
 
-            if self.bindings().is_true(
+            if self.bindings().is_true(unsafe {
                 self.bindings()
-                    .FPDFPageObj_GetMatrix(self.object_handle(), &mut matrix),
-            ) {
+                    .FPDFPageObj_GetMatrix(self.object_handle(), &mut matrix)
+            }) {
                 Ok(PdfMatrix::from_pdfium(matrix))
             } else {
                 Err(PdfiumError::PdfiumLibraryInternalError(
@@ -400,10 +427,10 @@ pub(crate) mod internal {
         /// Resets the raw transformation matrix for this page object, overwriting
         /// the existing transformation matrix.
         fn reset_matrix_impl(&self, matrix: PdfMatrix) -> Result<(), PdfiumError> {
-            if self.bindings().is_true(
+            if self.bindings().is_true(unsafe {
                 self.bindings()
-                    .FPDFPageObj_SetMatrix(self.object_handle(), &matrix.as_pdfium()),
-            ) {
+                    .FPDFPageObj_SetMatrix(self.object_handle(), &matrix.as_pdfium())
+            }) {
                 self.regenerate_content_after_mutation()
             } else {
                 Err(PdfiumError::PdfiumLibraryInternalError(
@@ -450,18 +477,6 @@ pub(crate) mod internal {
             }
         }
 
-        /// Returns `true` if this [PdfPageObject] can be successfully cloned by calling its
-        /// `try_clone()` function.
-        fn is_copyable_impl(&self) -> bool;
-
-        /// Attempts to clone this [PdfPageObject] by creating a new page object and copying across
-        /// all the properties of this [PdfPageObject] to the new page object.
-        fn try_copy_impl<'b>(
-            &self,
-            document_handle: FPDF_DOCUMENT,
-            bindings: &'b dyn PdfiumLibraryBindings,
-        ) -> Result<PdfPageObject<'b>, PdfiumError>;
-
         /// Copies this [PdfPageObject] object into a new [PdfPageXObjectFormObject], then adds
         /// the new form object to the page objects collection of the given [PdfPage],
         /// returning the new form object.
@@ -488,8 +503,7 @@ pub(crate) mod internal {
             };
 
             if let (Some(document_handle), Some(page_handle)) = (document_handle, page_handle) {
-                let mut group =
-                    PdfPageGroupObject::from_pdfium(document_handle, page_handle, page.bindings());
+                let mut group = PdfPageGroupObject::from_pdfium(document_handle, page_handle);
 
                 group.push(&mut object)?;
                 group.copy_to_page(page)
@@ -508,7 +522,9 @@ pub(crate) mod internal {
                 // Responsibility for de-allocation lies with us, not Pdfium, since
                 // the object is not attached to a page or an annotation.
 
-                self.bindings().FPDFPageObj_Destroy(self.object_handle());
+                unsafe {
+                    self.bindings().FPDFPageObj_Destroy(self.object_handle());
+                }
             }
         }
     }
@@ -517,14 +533,13 @@ pub(crate) mod internal {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use crate::utils::test::test_bind_to_pdfium;
 
     #[test]
     fn test_object_get_translation() -> Result<(), PdfiumError> {
         // Tests to make sure we can retrieve the correct horizontal and vertical translation deltas
         // from an object after applying a translation transformation.
 
-        let pdfium = test_bind_to_pdfium();
+        let pdfium = Pdfium::default();
 
         let mut document = pdfium.create_new_pdf()?;
 
@@ -558,7 +573,7 @@ mod tests {
         // Tests to make sure we can retrieve the correct horizontal and vertical scale factors
         // from an object after applying a scale transformation.
 
-        let pdfium = test_bind_to_pdfium();
+        let pdfium = Pdfium::default();
 
         let mut document = pdfium.create_new_pdf()?;
 
@@ -592,7 +607,7 @@ mod tests {
         // Tests to make sure we can retrieve the correct clockwise rotation angle from an object
         // after applying a rotation transformation.
 
-        let pdfium = test_bind_to_pdfium();
+        let pdfium = Pdfium::default();
 
         let mut document = pdfium.create_new_pdf()?;
 
@@ -626,7 +641,7 @@ mod tests {
         // Tests to make sure we can retrieve the correct skew axes values from an object
         // after applying a skew transformation.
 
-        let pdfium = test_bind_to_pdfium();
+        let pdfium = Pdfium::default();
 
         let mut document = pdfium.create_new_pdf()?;
 

@@ -2,15 +2,19 @@
 //! digital signature in a `PdfSignatures` collection.
 
 use crate::bindgen::FPDF_SIGNATURE;
-use crate::bindings::PdfiumLibraryBindings;
 use crate::error::{PdfiumError, PdfiumInternalError};
+use crate::pdfium::PdfiumLibraryBindingsAccessor;
 use crate::utils::mem::create_byte_buffer;
 use crate::utils::utf16le::get_string_from_pdfium_utf16le_bytes;
-use std::ffi::{c_uint, CString};
-use std::os::raw::{c_char, c_void};
+use std::ffi::CString;
+use std::marker::PhantomData;
+use std::os::raw::{c_char, c_int, c_uint, c_void};
+
+#[cfg(doc)]
+use crate::pdf::document::PdfDocument;
 
 /// The modification detection permission (MDP) applicable to a single digital signature
-/// in a `PdfDocument`.
+/// in a [PdfDocument].
 ///
 /// For more information on MDP, refer to "DocMDP" in Section 8.7.1 on page 731 of
 /// The PDF Reference, Sixth Edition. The permission levels in this enumeration
@@ -46,25 +50,56 @@ impl PdfSignatureModificationDetectionPermission {
     }
 }
 
-/// A single digital signature in a `PdfDocument`.
+/// The digest algorithm used by a single digital signature in a [PdfDocument].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PdfSignatureEncoding {
+    AdobePkcs7Detached,
+    AdobePkcs7Sha1,
+    AdobeX509RsaSha1,
+    EtsiCAdESDetached,
+    Other(String),
+}
+
+impl PdfSignatureEncoding {
+    #[inline]
+    pub(crate) fn from_pdfium(encoding: String) -> PdfSignatureEncoding {
+        match encoding.as_str() {
+            "adbe.pkcs7.detached" => PdfSignatureEncoding::AdobePkcs7Detached,
+            "adbe.pkcs7.sha1" => PdfSignatureEncoding::AdobePkcs7Sha1,
+            "adbe.x509.rsa_sha1" => PdfSignatureEncoding::AdobeX509RsaSha1,
+            "ETSI.CAdES.detached" => PdfSignatureEncoding::EtsiCAdESDetached,
+            _ => PdfSignatureEncoding::Other(encoding),
+        }
+    }
+}
+
+/// A single byte offset and byte length pair that can be used during digest calculation
+/// for a single digital signature in a [PdfDocument].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PdfSignatureByteRange {
+    offset: usize,
+    length: usize,
+}
+
+/// A single digital signature in a [PdfDocument].
 pub struct PdfSignature<'a> {
     handle: FPDF_SIGNATURE,
-    bindings: &'a dyn PdfiumLibraryBindings,
+    lifetime: PhantomData<&'a FPDF_SIGNATURE>,
 }
 
 impl<'a> PdfSignature<'a> {
     #[inline]
-    pub(crate) fn from_pdfium(
-        handle: FPDF_SIGNATURE,
-        bindings: &'a dyn PdfiumLibraryBindings,
-    ) -> Self {
-        PdfSignature { handle, bindings }
+    pub(crate) fn from_pdfium(handle: FPDF_SIGNATURE) -> Self {
+        PdfSignature {
+            handle,
+            lifetime: PhantomData,
+        }
     }
 
-    /// Returns the [PdfiumLibraryBindings] used by this [PdfSignature].
+    /// Returns the internal `FPDF_SIGNATURE` handle for this [PdfSignature].
     #[inline]
-    pub fn bindings(&self) -> &'a dyn PdfiumLibraryBindings {
-        self.bindings
+    pub(crate) fn handle(&self) -> FPDF_SIGNATURE {
+        self.handle
     }
 
     /// Returns the raw byte data for this [PdfSignature].
@@ -81,9 +116,10 @@ impl<'a> PdfSignature<'a> {
         // length and call FPDFSignatureObj_GetContents() again with a pointer to the buffer;
         // this will write the reason text to the buffer in UTF16-LE format.
 
-        let buffer_length =
-            self.bindings
-                .FPDFSignatureObj_GetContents(self.handle, std::ptr::null_mut(), 0);
+        let buffer_length = unsafe {
+            self.bindings()
+                .FPDFSignatureObj_GetContents(self.handle(), std::ptr::null_mut(), 0)
+        };
 
         if buffer_length == 0 {
             // The signature is empty.
@@ -93,11 +129,13 @@ impl<'a> PdfSignature<'a> {
 
         let mut buffer = create_byte_buffer(buffer_length as usize);
 
-        let result = self.bindings.FPDFSignatureObj_GetContents(
-            self.handle,
-            buffer.as_mut_ptr() as *mut c_void,
-            buffer_length,
-        );
+        let result = unsafe {
+            self.bindings().FPDFSignatureObj_GetContents(
+                self.handle(),
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer_length,
+            )
+        };
 
         assert_eq!(result, buffer_length);
 
@@ -116,9 +154,10 @@ impl<'a> PdfSignature<'a> {
         // length and call FPDFSignatureObj_GetReason() again with a pointer to the buffer;
         // this will write the reason text to the buffer in UTF16-LE format.
 
-        let buffer_length =
-            self.bindings
-                .FPDFSignatureObj_GetReason(self.handle, std::ptr::null_mut(), 0);
+        let buffer_length = unsafe {
+            self.bindings()
+                .FPDFSignatureObj_GetReason(self.handle, std::ptr::null_mut(), 0)
+        };
 
         if buffer_length == 0 {
             // There is no reason given for this signature.
@@ -128,11 +167,13 @@ impl<'a> PdfSignature<'a> {
 
         let mut buffer = create_byte_buffer(buffer_length as usize);
 
-        let result = self.bindings.FPDFSignatureObj_GetReason(
-            self.handle,
-            buffer.as_mut_ptr() as *mut c_void,
-            buffer_length,
-        );
+        let result = unsafe {
+            self.bindings().FPDFSignatureObj_GetReason(
+                self.handle(),
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer_length,
+            )
+        };
 
         assert_eq!(result, buffer_length);
 
@@ -155,9 +196,10 @@ impl<'a> PdfSignature<'a> {
         // length and call FPDFSignatureObj_GetTime() again with a pointer to the buffer;
         // this will write the timestamp to the buffer as an array of 7-bit ASCII characters.
 
-        let buffer_length =
-            self.bindings
-                .FPDFSignatureObj_GetTime(self.handle, std::ptr::null_mut(), 0);
+        let buffer_length = unsafe {
+            self.bindings()
+                .FPDFSignatureObj_GetTime(self.handle(), std::ptr::null_mut(), 0)
+        };
 
         if buffer_length == 0 {
             // There is no timestamp given for this signature.
@@ -167,11 +209,13 @@ impl<'a> PdfSignature<'a> {
 
         let mut buffer = create_byte_buffer(buffer_length as usize);
 
-        let result = self.bindings.FPDFSignatureObj_GetTime(
-            self.handle,
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer_length,
-        );
+        let result = unsafe {
+            self.bindings().FPDFSignatureObj_GetTime(
+                self.handle(),
+                buffer.as_mut_ptr() as *mut c_char,
+                buffer_length,
+            )
+        };
 
         assert_eq!(result, buffer_length);
 
@@ -190,9 +234,116 @@ impl<'a> PdfSignature<'a> {
     pub fn modification_detection_permission(
         &self,
     ) -> Result<PdfSignatureModificationDetectionPermission, PdfiumError> {
-        PdfSignatureModificationDetectionPermission::from_pdfium(
-            self.bindings
-                .FPDFSignatureObj_GetDocMDPPermission(self.handle),
-        )
+        PdfSignatureModificationDetectionPermission::from_pdfium(unsafe {
+            self.bindings()
+                .FPDFSignatureObj_GetDocMDPPermission(self.handle)
+        })
+    }
+
+    /// Returns the encoding of the signature value and key information in this
+    /// signature object.
+    ///
+    /// For more information on signature encodings, refer to the "SubFilter" property in
+    /// Section 8.7 on page 727 of The PDF Reference, Sixth Edition.
+    pub fn encoding(&self) -> Result<PdfSignatureEncoding, PdfiumError> {
+        // Retrieving the encoding from Pdfium is a two-step operation. First, we call
+        // FPDFSignatureObj_GetSubFilter() with a null buffer; this will retrieve the length of
+        // the encoding text in bytes. If the length is zero, then an error occurred.
+
+        // If the length is non-zero, then we reserve a byte buffer of the given
+        // length and call FPDFSignatureObj_GetSubFilter() again with a pointer to the buffer;
+        // this will write the encoding text to the buffer in 7-bit ASCII format.
+        let buffer_length = unsafe {
+            self.bindings()
+                .FPDFSignatureObj_GetSubFilter(self.handle(), std::ptr::null_mut(), 0)
+        };
+
+        if buffer_length == 0 {
+            // An error occurred.
+
+            return Err(PdfiumError::SignatureEncodingError);
+        }
+
+        let mut buffer = create_byte_buffer(buffer_length as usize);
+
+        let result = unsafe {
+            self.bindings().FPDFSignatureObj_GetSubFilter(
+                self.handle(),
+                buffer.as_mut_ptr() as *mut c_char,
+                buffer_length,
+            )
+        };
+
+        assert_eq!(result, buffer_length);
+
+        if let Ok(result) = CString::from_vec_with_nul(buffer) {
+            result
+                .into_string()
+                .map(PdfSignatureEncoding::from_pdfium)
+                .map_err(|_| PdfiumError::SignatureEncodingError)
+        } else {
+            Err(PdfiumError::SignatureEncodingError)
+        }
+    }
+
+    /// Returns the exact byte ranges for the digest calculation for this [PdfSignature].
+    /// Multiple non-contiguous byte ranges are used to describe a digest that does not include
+    /// the signature value returned by [PdfSignature::bytes].
+    ///
+    /// For more information on signature byte ranges, refer to the "ByteRange" property in
+    /// Section 8.7 on page 728 of The PDF Reference, Sixth Edition.
+    pub fn byte_range(&self) -> Result<Vec<PdfSignatureByteRange>, PdfiumError> {
+        // Retrieving the byte range array from Pdfium is a two-step operation. First, we call
+        // FPDFSignatureObj_GetByteRange() with a null buffer; this will retrieve the length of
+        // the byte range array in bytes. If the length is zero, then an error occurred.
+
+        // If the length is non-zero, then we reserve a byte buffer of the given
+        // length and call FPDFSignatureObj_GetByteRange() again with a pointer to the buffer;
+        // this will write the byte range array to the buffer.
+        let buffer_length = unsafe {
+            self.bindings()
+                .FPDFSignatureObj_GetByteRange(self.handle(), std::ptr::null_mut(), 0)
+        };
+
+        if buffer_length == 0 {
+            // An error occurred.
+
+            return Err(PdfiumError::SignatureByteRangeError);
+        }
+
+        if buffer_length % 2 != 0 {
+            // The array length is not an even number, and therefore cannot correctly represent
+            // an array of pairs.
+
+            return Err(PdfiumError::SignatureByteRangeError);
+        }
+
+        let mut buffer = create_byte_buffer(buffer_length as usize);
+
+        let result = unsafe {
+            self.bindings().FPDFSignatureObj_GetByteRange(
+                self.handle(),
+                buffer.as_mut_ptr() as *mut c_int,
+                buffer_length,
+            )
+        };
+
+        assert_eq!(result, buffer_length);
+
+        Ok(buffer
+            .chunks(2)
+            .map(|chunk: &[u8]| PdfSignatureByteRange {
+                offset: chunk[0] as usize,
+                length: chunk[1] as usize,
+            })
+            .collect())
     }
 }
+
+impl<'a> PdfiumLibraryBindingsAccessor<'a> for PdfSignature<'a> {}
+
+#[cfg(feature = "thread_safe")]
+unsafe impl<'a> Send for PdfSignature<'a> {}
+
+#[cfg(feature = "thread_safe")]
+unsafe impl<'a> Sync for PdfSignature<'a> {}
